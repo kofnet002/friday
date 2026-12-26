@@ -5,6 +5,7 @@ import {
   FileText,
   FolderKanban,
   FolderSearch,
+  Target,
   History,
   Sparkles,
   Upload,
@@ -31,6 +32,7 @@ import {
 } from '@/lib/session-context';
 import { cn } from '@/lib/utils';
 
+import { JobSection } from './job-section';
 import { ProjectsLibrary } from './projects-section';
 import { SessionsList } from './sessions-section';
 
@@ -170,7 +172,10 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
     setSessionId(res.sessionId);
     setSessionsRefresh((n) => n + 1);
     setNotice(
-      `New session ${res.sessionId.slice(0, 8)} created from ${res.repoCount} projects in ${res.root}.`,
+      `New session ${res.sessionId.slice(0, 8)} created from ${res.repoCount} projects in ${res.root}. ` +
+        (res.changedCount === 0
+          ? 'Nothing changed since the last scan, so the summary was reused.'
+          : `${res.changedCount} read again.`),
     );
   };
 
@@ -249,6 +254,14 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
       </Section>
 
       <Section
+        icon={<Target className="h-3.5 w-3.5" aria-hidden />}
+        title="Job match"
+        description="Paste a job description to see which projects to lead with and which gaps to prepare for. Live answers follow it. It is sent to Claude with your resume and project summary."
+      >
+        <JobSection sessionId={sessionId} />
+      </Section>
+
+      <Section
         icon={<Sparkles className="h-3.5 w-3.5" aria-hidden />}
         title="Output preferences"
         description="How the copilot should respond when you ask."
@@ -309,7 +322,7 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
       <Section
         icon={<History className="h-3.5 w-3.5" aria-hidden />}
         title="Sessions"
-        description="Each session has its own history, spend and audio budget. Switch to reuse one, or start a new one. New session from projects sends short README and package excerpts from that folder to Claude."
+        description="Each session has its own history, spend and audio budget. Switch to reuse one, or start a new one. New session from projects sends short README and package excerpts from that folder to Claude, and saves the most recently edited code on this Mac. When a question names a project, matching code goes to your answer model."
       >
         <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
           <Input
@@ -361,7 +374,8 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
         ) : null}
         {scanning ? (
           <p className="mb-3 text-xs text-neutral-500">
-            Reading each repo and writing a portfolio summary. This takes about half a minute.
+            Reading each repo and writing a portfolio summary. The first scan of a folder takes
+            about a minute; later ones only read what changed.
           </p>
         ) : null}
         {scanError ? (

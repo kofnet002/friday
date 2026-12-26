@@ -1,10 +1,10 @@
 'use client';
 
-import { Clock, Sparkles, Settings2, UserCog, type LucideIcon } from 'lucide-react';
+import { Clock, GraduationCap, Sparkles, Settings2, UserCog, type LucideIcon } from 'lucide-react';
 
 import { cn } from '@/lib/utils';
 
-export type FeatureKey = 'setup' | 'assist' | 'history' | 'settings';
+export type FeatureKey = 'setup' | 'assist' | 'practice' | 'history' | 'settings';
 
 interface FeatureDef {
   key: FeatureKey;
@@ -26,6 +26,13 @@ export const FEATURES: readonly FeatureDef[] = [
     primary: true,
   },
   { key: 'setup', label: 'Setup', icon: UserCog, width: 'w-[44rem] max-w-[94vw]', primary: false },
+  {
+    key: 'practice',
+    label: 'Practice',
+    icon: GraduationCap,
+    width: 'w-[42rem] max-w-[94vw]',
+    primary: false,
+  },
   {
     key: 'history',
     label: 'History',

@@ -10,6 +10,9 @@ import { fetchSessionProjects } from '@/lib/projects';
 import { BriefStatusBadge } from '../setup/project-ui';
 import { ModalShell } from './session-modals';
 
+// A projects scan can attach dozens.
+const SHOWN = 4;
+
 /** Attached-project chips for the overflow menu's Status block. Fetches on
  *  mount — the menu unmounts when closed, so each open is fresh after the
  *  user changes attachments in Setup. Renders nothing when none attached. */
@@ -42,7 +45,7 @@ export function AttachedProjectChips({
     <div className="flex items-start justify-between gap-2">
       <span className="shrink-0 text-neutral-600 dark:text-neutral-400">Projects</span>
       <div className="flex min-w-0 flex-wrap justify-end gap-1">
-        {projects.map((p) => (
+        {projects.slice(0, SHOWN).map((p) => (
           <button
             key={p.id}
             type="button"
@@ -54,6 +57,17 @@ export function AttachedProjectChips({
             <span className="truncate">{p.name}</span>
           </button>
         ))}
+        {projects.length > SHOWN ? (
+          <span
+            className="px-1 py-0.5 text-[10px] text-neutral-500"
+            title={projects
+              .slice(SHOWN)
+              .map((p) => p.name)
+              .join(', ')}
+          >
+            +{projects.length - SHOWN} more
+          </span>
+        ) : null}
       </div>
     </div>
   );

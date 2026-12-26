@@ -87,7 +87,9 @@ const CLAUDE_MODEL_KEY = 'friday.session.coding_claude_model';
 /** Claude models offered in screen mode, in picker order. */
 export const CLAUDE_MODEL_OPTIONS: readonly { id: ClaudeModel; label: string }[] = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
   { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
   { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
 ];
@@ -386,7 +388,7 @@ export async function fetchSessionsOverview(limit = 20): Promise<SessionsOvervie
 /** New session id carrying over `sessionId`'s role, resume and projects.
  *  Null when that session was never saved (nothing to carry over). */
 export type FromProjectsResult =
-  | { ok: true; sessionId: string; repoCount: number; root: string }
+  | { ok: true; sessionId: string; repoCount: number; changedCount: number; root: string }
   | { ok: false; error: string };
 
 /** New session whose context is a fresh scan of a projects folder, written
@@ -404,6 +406,7 @@ export async function createSessionFromProjects(
     const body = (await res.json().catch(() => ({}))) as {
       session_id?: string;
       repo_count?: number;
+      changed_count?: number;
       root?: string;
       detail?: string;
     };
@@ -414,6 +417,7 @@ export async function createSessionFromProjects(
       ok: true,
       sessionId: body.session_id,
       repoCount: body.repo_count ?? 0,
+      changedCount: body.changed_count ?? 0,
       root: body.root ?? path,
     };
   } catch {

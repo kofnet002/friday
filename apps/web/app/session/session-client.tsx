@@ -68,6 +68,7 @@ import {
 } from './coding-panel';
 import { FeatureBar, SECONDARY_FEATURES, getFeatureWidth, type FeatureKey } from './feature-bar';
 import { OverflowMenu } from './overflow-menu';
+import { PracticePanel } from './practice-panel';
 import { ProjectBriefModal } from './project-chips';
 import { TOKEN_WARN_RATIO, TokenBudgetPill } from './session-badges';
 import { CaptureCluster, ClusterDivider, DesktopToast, FridayMark } from './session-chrome';
@@ -82,6 +83,7 @@ import {
   type TranscriptLine,
   type TranscriptSource,
 } from './session-types';
+import { SessionReviewCard } from './session-review';
 import { Transcript } from './transcript';
 import { useClickThrough, useDropZones } from './use-desktop-window';
 
@@ -274,6 +276,8 @@ export function SessionClient() {
 
   // Active feature popover (null = no popover open, transcript visible behind)
   const [activeFeature, setActiveFeature] = useState<FeatureKey | null>(null);
+  const practisingRef = useRef(false);
+  practisingRef.current = activeFeature === 'practice';
   const [assistView, setAssistView] = useState<AssistView>('answers');
 
   // Recording timer
@@ -643,6 +647,12 @@ export function SessionClient() {
     if (msg.type === 'qd_dedup') {
       setQdDedupAt(Date.now());
       return;
+    }
+    if (
+      practisingRef.current &&
+      (msg.type === 'question_candidate' || msg.type === 'question_detected')
+    ) {
+      return; // Friday must not answer its own practice question.
     }
     if (msg.type === 'question_candidate') {
       if (suppressAutoQuestion(msg.question)) return;
@@ -1514,8 +1524,11 @@ export function SessionClient() {
     setStatus('recording');
     // Open the unified workspace as soon as audio starts so the user can
     // see transcript + answers without an extra click.
-    setAssistView('answers');
-    setActiveFeature('assist');
+    // Practice listens from its own panel, so leave that one open.
+    if (!practisingRef.current) {
+      setAssistView('answers');
+      setActiveFeature('assist');
+    }
     return true;
   };
 
@@ -2067,6 +2080,11 @@ export function SessionClient() {
     }
   }, [entries, refreshHistory, refreshUsage]);
 
+  // A reopened or switched session has history from before this window.
+  useEffect(() => {
+    if (activeFeature === 'history') void refreshHistory();
+  }, [activeFeature, refreshHistory]);
+
   // Refresh usage when a coding solution finishes streaming, and once on
   // initial session id resolution so the pill shows last-known total.
   const refreshedCodingIdsRef = useRef<Set<string>>(new Set());
@@ -2296,7 +2314,24 @@ export function SessionClient() {
       );
     }
     if (key === 'history') {
-      return <HistoryList qa={history} loading={historyLoading} onExport={exportSession} />;
+      return (
+        <>
+          <SessionReviewCard sessionId={sessionId} qaCount={history.length} />
+          <HistoryList qa={history} loading={historyLoading} onExport={exportSession} />
+        </>
+      );
+    }
+    if (key === 'practice') {
+      return (
+        <PracticePanel
+          sessionId={sessionId}
+          finals={finals}
+          partial={interims.candidate}
+          listening={status === 'recording'}
+          onListen={start}
+          onStopListening={stop}
+        />
+      );
     }
     if (key === 'settings') {
       return (
