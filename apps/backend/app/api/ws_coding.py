@@ -12,6 +12,7 @@ from app.db import record_agent_trace, record_coding_solution
 from app.logging import log
 from app.prompts.coding_modes import CodingMode
 from app.redis_client import store_solution
+from app.services.claude_api import normalize_claude_model
 from app.services.code_runner import run_solution_tests
 from app.services.coding_agent import (
     AgentUnavailableError,
@@ -19,7 +20,6 @@ from app.services.coding_agent import (
     stream_coding_agent,
 )
 from app.services.coding_extraction import problem_fingerprint
-from app.services.claude_api import normalize_claude_model
 from app.services.coding_solution import (
     Provider,
     resolved_model,
@@ -27,6 +27,7 @@ from app.services.coding_solution import (
     stream_coding,
 )
 from app.services.limits import check_token_budget
+from app.services.metering import meter
 from app.services.usage import record_solution_call
 
 router = APIRouter()
@@ -372,31 +373,46 @@ async def ws_coding_solution(websocket: WebSocket, session_id: str | None = None
         ) or ""
         input_tokens = max(1, len(input_blob) // 4)
 
-        try:
-            async for token in stream_coding(
-                provider=provider,
-                mode=mode,
-                problem=problem if mode in ("solve", "tests") else None,
-                code=code,
-                error=error_text,
-                hint=hint,
-                language=language,
-                extra_instructions=extra,
-                prior_solution=prior_solution if mode == "solve" else None,
-                feedback=feedback if mode == "solve" else None,
-                on_fallback=_on_fallback,
-                claude_model=claude_model,
-            ):
-                collected.append(token)
-                await send_json({"type": "token", "text": token})
-            await send_json({"type": "done"})
-        except asyncio.CancelledError:
-            await send_json({"type": "cancelled"})
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.error("ws_coding.stream_error", error=str(exc), mode=mode)
-            await send_json({"type": "error", "message": str(exc)})
-            return
+        with meter() as usage:
+            try:
+                async for token in stream_coding(
+                    provider=provider,
+                    mode=mode,
+                    problem=problem if mode in ("solve", "tests") else None,
+                    code=code,
+                    error=error_text,
+                    hint=hint,
+                    language=language,
+                    extra_instructions=extra,
+                    prior_solution=prior_solution if mode == "solve" else None,
+                    feedback=feedback if mode == "solve" else None,
+                    on_fallback=_on_fallback,
+                    claude_model=claude_model,
+                ):
+                    collected.append(token)
+                    await send_json({"type": "token", "text": token})
+                await send_json({"type": "done"})
+            except asyncio.CancelledError:
+                await send_json({"type": "cancelled"})
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.error("ws_coding.stream_error", error=str(exc), mode=mode)
+                await send_json({"type": "error", "message": str(exc)})
+                return
+            finally:
+                # In `finally` because a cancelled solve is billed too.
+                if session_id and (usage.reported or collected):
+                    try:
+                        await record_solution_call(
+                            session_id=session_id,
+                            provider=effective_provider,
+                            model=effective_model,
+                            input_tokens=input_tokens,
+                            output_tokens=max(1, len("".join(collected)) // 4),
+                            usage=usage,
+                        )
+                    except Exception as exc:
+                        log.warning("ws_coding.usage_failed", error=str(exc))
 
         solution_text = "".join(collected).strip()
         # Only `solve` mode persists to the coding_solutions table — the
@@ -428,19 +444,6 @@ async def ws_coding_solution(websocket: WebSocket, session_id: str | None = None
                 )
             except Exception as exc:  # noqa: BLE001
                 log.warning("coding_solutions.save_failed", error=str(exc))
-
-        if session_id:
-            output_tokens = max(1, len(solution_text) // 4)
-            try:
-                await record_solution_call(
-                    session_id=session_id,
-                    provider=effective_provider,
-                    model=effective_model,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                )
-            except Exception:  # noqa: BLE001
-                pass
 
         # Self-verification — only for solve mode (explain/debug/tests have
         # no problem examples to check against). Runs the streamed solution

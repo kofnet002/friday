@@ -87,7 +87,9 @@ const CLAUDE_MODEL_KEY = 'friday.session.coding_claude_model';
 /** Claude models offered in screen mode, in picker order. */
 export const CLAUDE_MODEL_OPTIONS: readonly { id: ClaudeModel; label: string }[] = [
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
   { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
   { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
 ];
@@ -186,6 +188,19 @@ export async function fetchSessionDetail(
     return (await res.json()) as { qa: QAHistoryRow[] };
   } catch {
     return null;
+  }
+}
+
+/** Permanently delete a session. Null on success, else why it failed. */
+export async function deleteSession(sessionId: string): Promise<string | null> {
+  try {
+    const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+    // Already gone is what was asked for.
+    return res.ok || res.status === 404 ? null : `request failed (${res.status})`;
+  } catch {
+    return 'could not reach the backend';
   }
 }
 
@@ -298,6 +313,25 @@ export async function fetchSessionUsage(sessionId: string): Promise<SessionUsage
   }
 }
 
+export interface SpeedRow {
+  metric: 'first_token' | 'total' | 'visible';
+  model: string;
+  count: number;
+  p50_ms: number;
+  p90_ms: number;
+}
+
+/** Answer waits over the last 30 days, most-used model first. */
+export async function fetchAnswerSpeed(): Promise<SpeedRow[]> {
+  try {
+    const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/speed`);
+    if (!res.ok) return [];
+    return ((await res.json()) as { rows: SpeedRow[] }).rows;
+  } catch {
+    return [];
+  }
+}
+
 export async function uploadResume(
   sessionId: string,
   file: File,
@@ -331,11 +365,13 @@ export interface SessionOverviewRow {
   has_resume: boolean;
   qa_count: number;
   cost_usd: number;
+  tokens_used: number;
   audio_minutes_used: number;
 }
 
 export interface SessionsOverview {
   sessions: SessionOverviewRow[];
+  token_limit: number;
   audio_minutes_limit: number;
 }
 
@@ -351,6 +387,44 @@ export async function fetchSessionsOverview(limit = 20): Promise<SessionsOvervie
 
 /** New session id carrying over `sessionId`'s role, resume and projects.
  *  Null when that session was never saved (nothing to carry over). */
+export type FromProjectsResult =
+  | { ok: true; sessionId: string; repoCount: number; changedCount: number; root: string }
+  | { ok: false; error: string };
+
+/** New session whose context is a fresh scan of a projects folder, written
+ *  up by one model call (~20–40 s). */
+export async function createSessionFromProjects(
+  path: string,
+  jobTitle?: string,
+): Promise<FromProjectsResult> {
+  try {
+    const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/from-projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, job_title: jobTitle || undefined }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      session_id?: string;
+      repo_count?: number;
+      changed_count?: number;
+      root?: string;
+      detail?: string;
+    };
+    if (!res.ok || !body.session_id) {
+      return { ok: false, error: body.detail ?? `request failed (${res.status})` };
+    }
+    return {
+      ok: true,
+      sessionId: body.session_id,
+      repoCount: body.repo_count ?? 0,
+      changedCount: body.changed_count ?? 0,
+      root: body.root ?? path,
+    };
+  } catch {
+    return { ok: false, error: 'could not reach the backend' };
+  }
+}
+
 export async function forkSession(sessionId: string): Promise<string | null> {
   try {
     const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/${sessionId}/fork`, {

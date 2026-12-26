@@ -38,6 +38,9 @@ class Settings(BaseSettings):
     # answers are latency-bound: measured on the real answer prompt, Sonnet
     # 5.5 started streaming in ~1.0 s median vs ~2.3 s for Opus 5.5, at half
     # the price, with equivalent answer quality. Coding keeps Opus's depth.
+    # Sonnet 5.6 (Dec 2026, evals/projects, 24 answers each): equally correct
+    # and 0 unsupported claims vs 3, but first token at 2.1 s vs 0.7 s, because
+    # its thinking can't be turned off. Too slow for live answers.
     anthropic_answer_model: str = Field(default="claude-sonnet-5-5")
     # Which transport non-agent Claude calls use (answers, solves, vision,
     # question detection, function calling):

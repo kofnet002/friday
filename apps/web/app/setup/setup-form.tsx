@@ -1,6 +1,15 @@
 'use client';
 
-import { Briefcase, FileText, FolderKanban, History, Sparkles, Upload } from 'lucide-react';
+import {
+  Briefcase,
+  FileText,
+  FolderKanban,
+  FolderSearch,
+  Target,
+  History,
+  Sparkles,
+  Upload,
+} from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { useEffect, useState, type ReactNode } from 'react';
 import type { AnswerProvider, InterviewType } from '@friday/shared-types';
@@ -10,6 +19,7 @@ import { Input } from '@/components/ui/input';
 import { Select } from '@/components/ui/select';
 import { Textarea } from '@/components/ui/textarea';
 import {
+  createSessionFromProjects,
   fetchContext,
   fetchLatestSession,
   forkSession,
@@ -22,8 +32,12 @@ import {
 } from '@/lib/session-context';
 import { cn } from '@/lib/utils';
 
+import { JobSection } from './job-section';
 import { ProjectsLibrary } from './projects-section';
 import { SessionsList } from './sessions-section';
+
+const DEFAULT_PROJECTS_DIR = '~/Documents/projects';
+const PROJECTS_DIR_KEY = 'friday.projectsDir';
 
 export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
   const router = useRouter();
@@ -47,6 +61,34 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
   // One-line confirmation after starting or switching sessions.
   const [notice, setNotice] = useState<string | null>(null);
   const [sessionsRefresh, setSessionsRefresh] = useState(0);
+  const [projectsDir, setProjectsDir] = useState(DEFAULT_PROJECTS_DIR);
+  const [scanning, setScanning] = useState(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+
+  // Desktop only: the native folder picker (hidden from capture in stealth).
+  const [chooseFolder, setChooseFolder] = useState<FridayApi['chooseFolder']>();
+
+  useEffect(() => {
+    const saved = window.localStorage.getItem(PROJECTS_DIR_KEY);
+    if (saved) setProjectsDir(saved);
+    setChooseFolder(() => window.friday?.chooseFolder);
+  }, []);
+
+  // The folder is remembered as soon as it changes, not only after a scan.
+  const changeProjectsDir = (dir: string) => {
+    setProjectsDir(dir);
+    if (dir.trim() && dir.trim() !== DEFAULT_PROJECTS_DIR) {
+      window.localStorage.setItem(PROJECTS_DIR_KEY, dir.trim());
+    } else {
+      window.localStorage.removeItem(PROJECTS_DIR_KEY);
+    }
+  };
+
+  const browseProjectsDir = async () => {
+    if (!chooseFolder) return;
+    const { path: chosen } = await chooseFolder();
+    if (chosen) changeProjectsDir(chosen);
+  };
 
   // Fill the form from a saved session. An unsaved id keeps what's typed.
   const loadSession = (id: string) => {
@@ -112,6 +154,28 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
       forked
         ? `New session ${id.slice(0, 8)} started. Role, resume and projects carried over; history, spend and audio start from zero.`
         : `New session ${id.slice(0, 8)}. Fill in the context and start it.`,
+    );
+  };
+
+  // Scan the projects folder again and start a session from what's there.
+  const newSessionFromProjects = async () => {
+    const dir = projectsDir.trim() || DEFAULT_PROJECTS_DIR;
+    setScanning(true);
+    setScanError(null);
+    setNotice(null);
+    const res = await createSessionFromProjects(dir, jobTitle.trim() || undefined);
+    setScanning(false);
+    if (!res.ok) {
+      setScanError(res.error);
+      return;
+    }
+    setSessionId(res.sessionId);
+    setSessionsRefresh((n) => n + 1);
+    setNotice(
+      `New session ${res.sessionId.slice(0, 8)} created from ${res.repoCount} projects in ${res.root}. ` +
+        (res.changedCount === 0
+          ? 'Nothing changed since the last scan, so the summary was reused.'
+          : `${res.changedCount} read again.`),
     );
   };
 
@@ -190,6 +254,14 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
       </Section>
 
       <Section
+        icon={<Target className="h-3.5 w-3.5" aria-hidden />}
+        title="Job match"
+        description="Paste a job description to see which projects to lead with and which gaps to prepare for. Live answers follow it. It is sent to Claude with your resume and project summary."
+      >
+        <JobSection sessionId={sessionId} />
+      </Section>
+
+      <Section
         icon={<Sparkles className="h-3.5 w-3.5" aria-hidden />}
         title="Output preferences"
         description="How the copilot should respond when you ask."
@@ -250,8 +322,67 @@ export function SetupForm({ onComplete }: { onComplete?: () => void } = {}) {
       <Section
         icon={<History className="h-3.5 w-3.5" aria-hidden />}
         title="Sessions"
-        description="Each session has its own history, spend and audio budget. Switch to reuse one, or start a new session below."
+        description="Each session has its own history, spend and audio budget. Switch to reuse one, or start a new one. New session from projects sends short README and package excerpts from that folder to Claude, and saves the most recently edited code on this Mac. When a question names a project, matching code goes to your answer model."
       >
+        <div className="mb-3 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <Input
+            aria-label="Projects folder"
+            value={projectsDir}
+            onChange={(e) => changeProjectsDir(e.target.value)}
+            onKeyDown={(e) => {
+              // Enter here must not submit the whole setup form.
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                if (!scanning) void newSessionFromProjects();
+              }
+            }}
+            placeholder={DEFAULT_PROJECTS_DIR}
+            className="font-mono text-xs sm:flex-1"
+            spellCheck={false}
+            disabled={scanning}
+          />
+          {chooseFolder ? (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void browseProjectsDir()}
+              disabled={scanning}
+            >
+              Browse…
+            </Button>
+          ) : null}
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void newSessionFromProjects()}
+            disabled={scanning}
+          >
+            <FolderSearch className="mr-1.5 h-3.5 w-3.5" aria-hidden />
+            {scanning ? 'Scanning…' : 'New session from projects'}
+          </Button>
+        </div>
+        {!scanning && projectsDir.trim() !== DEFAULT_PROJECTS_DIR ? (
+          <button
+            type="button"
+            onClick={() => changeProjectsDir(DEFAULT_PROJECTS_DIR)}
+            className="-mt-1 mb-3 self-start text-left text-xs text-neutral-500 underline-offset-2 hover:text-neutral-800 hover:underline dark:hover:text-neutral-200"
+          >
+            Reset to {DEFAULT_PROJECTS_DIR}
+          </button>
+        ) : null}
+        {scanning ? (
+          <p className="mb-3 text-xs text-neutral-500">
+            Reading each repo and writing a portfolio summary. The first scan of a folder takes
+            about a minute; later ones only read what changed.
+          </p>
+        ) : null}
+        {scanError ? (
+          <p role="alert" className="mb-3 text-xs text-red-600 dark:text-red-400">
+            Couldn&apos;t create a session from projects: {scanError}
+          </p>
+        ) : null}
         <SessionsList
           sessionId={sessionId}
           refreshKey={sessionsRefresh}

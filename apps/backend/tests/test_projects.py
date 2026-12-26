@@ -489,7 +489,7 @@ async def test_folder_source_indexes_code_and_answers_cite_it(client: Any, home:
 
     # Refs go in the per-question user turn, with exact path + lines.
     user = answer_user_prompt("Why are coupons capped?", code_refs=refs)
-    assert f'<code_reference path="src/cart.py" lines="1-{refs[0].end_line}">' in user
+    assert f'<code_reference project="shop" path="src/cart.py" lines="1-{refs[0].end_line}">' in user
 
     # Other projects' code is never returned; deleting the source drops its index.
     assert await find_code_refs(["other"], "discount coupons") == ()

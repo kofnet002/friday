@@ -27,13 +27,13 @@ from app.prompts.question_detection import (
 from app.redis_client import (
     get_last_answer,
     get_qd_fallback,
-    recent_transcript_entries,
     set_qd_fallback,
 )
 from app.services.claude_agent_auth import claude_available
 from app.services.claude_api import claude_transport, complete_claude_api
 from app.services.usage import record_qd_call
 from app.settings import settings
+from app.transcripts import recent_transcript_entries
 
 # (question, confidence, is_follow_up)
 QuestionCallback = Callable[[str, float, bool], Awaitable[None]]

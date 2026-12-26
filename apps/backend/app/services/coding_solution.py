@@ -22,7 +22,6 @@ from app.prompts.coding_solution import (
     REFINE_DEEPSEEK_MODEL,
     REFINE_GEMINI_MODEL,
     REFINE_MAX_OUTPUT_TOKENS,
-    REFINE_OPENAI_MODEL,
     SOLUTION_ANTHROPIC_MODEL,
     SOLUTION_DEEPSEEK_MODEL,
     SOLUTION_GEMINI_MODEL,
@@ -37,6 +36,7 @@ from app.services import _breaker
 from app.services._fallback import stream_with_fallback
 from app.services._retry import retry_stream
 from app.services.claude_api import claude_transport, claude_uses_api, stream_claude_api
+from app.services.metering import report_gemini, report_openai
 from app.settings import settings
 
 Provider = Literal["gemini", "openai", "deepseek", "claude"]
@@ -304,10 +304,16 @@ async def _stream_gemini(system: str, user: str, *, deep: bool = False) -> Async
             thinking_config=thinking,
         ),
     )
-    async for chunk in stream:
-        text = getattr(chunk, "text", None)
-        if text:
-            yield text
+    last_usage = None
+    try:
+        async for chunk in stream:
+            # Running totals; the last chunk has the final numbers.
+            last_usage = getattr(chunk, "usage_metadata", None) or last_usage
+            text = getattr(chunk, "text", None)
+            if text:
+                yield text
+    finally:
+        report_gemini(last_usage)
 
 
 async def _stream_openai(system: str, user: str, *, deep: bool = False) -> AsyncIterator[str]:
@@ -328,10 +334,13 @@ async def _stream_openai(system: str, user: str, *, deep: bool = False) -> Async
             {"role": "user", "content": user},
         ],
         stream=True,
+        stream_options={"include_usage": True},
         temperature=SOLUTION_TEMPERATURE,
         max_tokens=max_tokens,
     )
     async for chunk in stream:
+        if chunk.usage:
+            report_openai(chunk.usage)
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta
@@ -360,10 +369,13 @@ async def _stream_deepseek(system: str, user: str, *, deep: bool = False) -> Asy
             {"role": "user", "content": user},
         ],
         stream=True,
+        stream_options={"include_usage": True},
         temperature=SOLUTION_TEMPERATURE,
         max_tokens=max_tokens,
     )
     async for chunk in stream:
+        if chunk.usage:
+            report_openai(chunk.usage)
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta

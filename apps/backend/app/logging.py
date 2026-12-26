@@ -20,7 +20,6 @@ from typing import Any
 
 import structlog
 
-
 # Patterns we recognize as secrets. Each match is replaced with a marker
 # that preserves a small tail so logs stay debuggable ("sk-…last4"-style).
 _KEY_PATTERNS: list[re.Pattern[str]] = [
@@ -77,7 +76,31 @@ def configure_logging() -> None:
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / "backend.log"
 
-    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stdout)]
+    json_mode = os.getenv("FRIDAY_JSON_LOGS") == "1"
+    shared: list[Any] = [
+        structlog.contextvars.merge_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+        _redact_processor,  # last before render so it sees everything
+    ]
+
+    def formatter(*, colors: bool) -> logging.Formatter:
+        renderer: Any = (
+            structlog.processors.JSONRenderer()
+            if json_mode
+            else structlog.dev.ConsoleRenderer(colors=colors)
+        )
+        return structlog.stdlib.ProcessorFormatter(
+            # Library logs (httpx, uvicorn) get the same timestamp + redaction.
+            foreign_pre_chain=shared,
+            processors=[structlog.stdlib.ProcessorFormatter.remove_processors_meta, renderer],
+        )
+
+    console = logging.StreamHandler(sys.stdout)
+    console.setFormatter(formatter(colors=sys.stdout.isatty()))
+    handlers: list[logging.Handler] = [console]
     try:
         file_handler = RotatingFileHandler(
             log_file,
@@ -85,6 +108,7 @@ def configure_logging() -> None:
             backupCount=5,
             encoding="utf-8",
         )
+        file_handler.setFormatter(formatter(colors=False))
         handlers.append(file_handler)
     except OSError:
         # Read-only home or sandboxed: skip file logging gracefully.
@@ -92,33 +116,15 @@ def configure_logging() -> None:
 
     level_name = os.getenv("FRIDAY_LOG_LEVEL", "INFO").upper()
     level = getattr(logging, level_name, logging.INFO)
-    logging.basicConfig(
-        format="%(message)s",
-        level=level,
-        handlers=handlers,
-        force=True,
-    )
-
-    json_mode = os.getenv("FRIDAY_JSON_LOGS") == "1"
-    renderer: Any = (
-        structlog.processors.JSONRenderer()
-        if json_mode
-        else structlog.dev.ConsoleRenderer(colors=True)
-    )
+    logging.basicConfig(level=level, handlers=handlers, force=True)
 
     structlog.configure(
-        processors=[
-            structlog.contextvars.merge_contextvars,
-            structlog.processors.add_log_level,
-            structlog.processors.TimeStamper(fmt="iso"),
-            structlog.processors.StackInfoRenderer(),
-            structlog.processors.format_exc_info,
-            _redact_processor,  # last before render so it sees everything
-            renderer,
-        ],
+        processors=[*shared, structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        # Through stdlib logging, so events reach the file as well as stdout.
+        logger_factory=structlog.stdlib.LoggerFactory(),
         wrapper_class=structlog.make_filtering_bound_logger(level),
         cache_logger_on_first_use=True,
     )
 
 
-log = structlog.get_logger()
+log = structlog.get_logger("friday")

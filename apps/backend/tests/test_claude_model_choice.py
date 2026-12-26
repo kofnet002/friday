@@ -6,7 +6,9 @@ from app.services.usage import PRICING
 def test_screen_mode_offers_current_claude_models():
     assert CLAUDE_MODEL_CHOICES == (
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-sonnet-5-5",
+        "claude-sonnet-5-6",
         "claude-haiku-5-5",
         "claude-fable-5-2",
     )

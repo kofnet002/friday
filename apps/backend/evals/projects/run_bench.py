@@ -69,6 +69,7 @@ RESULTS = HERE / "results"
 
 ALL_MODELS = [
     "claude-opus-5-5",
+    "claude-sonnet-5-6",
     "claude-sonnet-5-5",
     "claude-haiku-5-5",
     "claude-haiku-5-5:nothink",  # Haiku 5.5 is the one 5.x model that can disable thinking

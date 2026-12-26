@@ -179,6 +179,8 @@ def test_valid_visual_frames_drops_out_of_range_and_duplicates():
 def test_extraction_prompt_asks_for_tables_charts_and_visual_frames():
     from app.prompts.coding_extraction import (
         CODING_EXTRACTION_SYSTEM_PROMPT as P,
+    )
+    from app.prompts.coding_extraction import (
         CODING_EXTRACTION_VERSION,
     )
 
@@ -194,6 +196,8 @@ def test_visible_context_holds_only_page_content_in_both_prompt_twins():
 
     from app.prompts.coding_extraction import (
         CODING_EXTRACTION_SYSTEM_PROMPT as P,
+    )
+    from app.prompts.coding_extraction import (
         CODING_EXTRACTION_VERSION,
     )
 

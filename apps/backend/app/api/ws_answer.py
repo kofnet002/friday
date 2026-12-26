@@ -4,6 +4,7 @@ import asyncio
 import base64
 import binascii
 import json
+import time
 from typing import Any, Literal
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -17,18 +18,24 @@ from app.redis_client import (
     get_screen_image,
     get_screen_image_label,
     get_screen_references,
-    recent_transcript_text,
     set_last_answer,
 )
 from app.services import latency
 from app.services.answer import Provider, claude_answer_model, stream_answer
 from app.services.claude_api import normalize_claude_model
+from app.services.coach import job_fit_text
 from app.services.limits import check_token_budget
-from app.services.code_search import find_code_refs
-from app.services.project_context import load_project_contexts
+from app.services.metering import TokenUsage, meter
+from app.services.project_context import (
+    find_session_code,
+    has_scanned_code,
+    load_project_contexts,
+)
 from app.services.screen_memory import answer_image_keys
+from app.services.timings import Metric, record_timing
 from app.services.usage import ANSWER_PROMPT_OVERHEAD_TOKENS, record_answer_call
 from app.settings import settings
+from app.transcripts import recent_transcript_text
 
 router = APIRouter()
 
@@ -152,6 +159,7 @@ async def ws_answer(websocket: WebSocket, session_id: str | None = None) -> None
         # trailing `cancelled` / tokens can still arrive after the client has
         # moved on — the id lets it drop them instead of corrupting the new
         # answer.
+        requested_at = time.perf_counter()
         rid = request.get("request_id")
         request_id = rid if isinstance(rid, str) and rid else None
 
@@ -267,15 +275,17 @@ async def ws_answer(websocket: WebSocket, session_id: str | None = None) -> None
             screen_visuals=screen_visuals_state(len(images), wanted_images),
             prior_turns=prior_turns,
             projects=projects,
-            code_refs=await find_code_refs(
-                [p.project_id for p in projects if p.project_id],
+            has_code=await has_scanned_code(session_id),
+            job_fit=job_fit_text(persisted.get("tailoring_json")),
+            code_refs=await find_session_code(
+                session_id,
                 # Follow-ups ("why there?") lean on the thread's opening
                 # question for retrieval keywords.
                 " ".join([question, *(t.content for t in prior_turns if t.role == "user")]),
-                hints="\n".join(f"{p.brief or ''}\n{p.raw_text or ''}" for p in projects),
-            )
-            if projects
-            else (),
+                contexts=projects,
+                thread=" ".join(t.content for t in prior_turns),
+                transcript=recent_transcript or "",
+            ),
         )
 
         # Screen-originated answers carry the Screen panel's Claude model.
@@ -332,31 +342,74 @@ async def ws_answer(websocket: WebSocket, session_id: str | None = None) -> None
             )
             log.info("answer.fallback", session_id=session_id, prev=prev, next=nxt)
 
+        async def timed(metric: Metric) -> None:
+            await record_timing(
+                metric,
+                (time.perf_counter() - requested_at) * 1000,
+                session_id=session_id,
+                provider=effective_provider,
+                model=effective_model,
+            )
+
+        async def record_usage(usage: TokenUsage, text: str) -> None:
+            if not session_id or not (usage.reported or text):
+                return
+            # chars/4 estimate, used only when the transport reports nothing
+            # (the subscription CLI).
+            chars = (
+                len(question)
+                + len(context.recent_transcript or "")
+                + sum(len(t.content) for t in prior_turns)
+                + sum(len(p.brief or "") + len(p.raw_text or "") for p in context.projects)
+                + sum(len(r.code) for r in context.code_refs)
+            )
+            try:
+                await record_answer_call(
+                    session_id=session_id,
+                    provider=effective_provider,
+                    model=effective_model,
+                    input_tokens=ANSWER_PROMPT_OVERHEAD_TOKENS + chars // 4,
+                    output_tokens=max(1, len(text) // 4),
+                    usage=usage,
+                )
+            except Exception as exc:
+                log.warning("ws_answer.usage_failed", error=str(exc))
+
         collected: list[str] = []
-        try:
-            async for token in stream_answer(
-                provider,
-                question,
-                context,
-                on_fallback=_on_fallback,
-                claude_model=claude_model,
-                images=images or None,
-                image_labels=image_labels if images else None,
-                # Screen questions think first so the visible answer is final.
-                effort=settings.anthropic_screen_effort if from_screen else None,
-            ):
-                if not collected:
-                    latency.mark(candidate_id, "first_token")
-                collected.append(token)
-                await send({"type": "token", "text": token})
-            await send({"type": "done"})
-        except asyncio.CancelledError:
-            await send({"type": "cancelled"})
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.error("ws_answer.stream_error", error=str(exc))
-            await send({"type": "error", "message": str(exc)})
-            return
+        with meter() as usage:
+            try:
+                async for token in stream_answer(
+                    provider,
+                    question,
+                    context,
+                    on_fallback=_on_fallback,
+                    claude_model=claude_model,
+                    images=images or None,
+                    image_labels=image_labels if images else None,
+                    # Screen questions think first so the visible answer is final.
+                    effort=settings.anthropic_screen_effort if from_screen else None,
+                ):
+                    if not collected:
+                        await timed("first_token")
+                        latency.describe(
+                            candidate_id, session_id, effective_provider, effective_model
+                        )
+                        latency.mark(candidate_id, "first_token")
+                    collected.append(token)
+                    await send({"type": "token", "text": token})
+                await send({"type": "done"})
+                await timed("total")
+            except asyncio.CancelledError:
+                await send({"type": "cancelled"})
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.error("ws_answer.stream_error", error=str(exc))
+                await send({"type": "error", "message": str(exc)})
+                return
+            finally:
+                # In `finally` because cancelled and discarded speculative
+                # answers are billed too.
+                await record_usage(usage, "".join(collected))
 
         if commit_event is not None and candidate_id is not None:
             try:
@@ -391,35 +444,6 @@ async def ws_answer(websocket: WebSocket, session_id: str | None = None) -> None
                 await set_last_answer(session_id, question, answer_text)
             except Exception as exc:  # noqa: BLE001
                 log.warning("ws_answer.qa_cache_failed", error=str(exc))
-
-            # Record answer-stream usage so the cost pill reflects copilot
-            # spend (previously uncounted entirely). Token counts are a
-            # rough char/4 proxy: input = system-prompt overhead + question
-            # + recent transcript + prior thread turns; output = answer.
-            try:
-                prior_chars = sum(len(t.content) for t in prior_turns)
-                transcript_chars = len(context.recent_transcript or "")
-                # Attached project briefs/sources can dwarf the fixed
-                # overhead (tens of thousands of tokens). Counted at full
-                # input price; prompt caching makes repeat questions
-                # cheaper, so this errs high rather than 10x low.
-                project_chars = sum(
-                    len(p.brief or "") + len(p.raw_text or "") for p in context.projects
-                ) + sum(len(r.code) for r in context.code_refs)
-                input_tokens = (
-                    ANSWER_PROMPT_OVERHEAD_TOKENS
-                    + (len(question) + transcript_chars + prior_chars + project_chars) // 4
-                )
-                output_tokens = max(1, len(answer_text) // 4)
-                await record_answer_call(
-                    session_id=session_id,
-                    provider=effective_provider,
-                    model=effective_model,
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                )
-            except Exception:  # noqa: BLE001
-                pass
 
     try:
         while True:

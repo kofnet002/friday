@@ -142,6 +142,58 @@ CREATE VIRTUAL TABLE IF NOT EXISTS project_code_fts USING fts5(
     tokenize = 'porter unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS transcript_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    text TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    UNIQUE (session_id, ts, text)
+);
+
+-- How long people waited: 'first_token' and 'total' from the request,
+-- 'visible' from the interviewer's last word. Milliseconds.
+CREATE TABLE IF NOT EXISTS latency_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    metric TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    ms REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_latency_created ON latency_log(created_at);
+
+CREATE TABLE IF NOT EXISTS session_reviews (
+    session_id TEXT PRIMARY KEY,
+    review_json TEXT NOT NULL,
+    qa_count INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS practice_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    topic TEXT,
+    answer TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    feedback_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_practice_session
+    ON practice_attempts(session_id, created_at DESC);
+
+-- Last scan of a projects folder, so a rescan only pays for what changed.
+CREATE TABLE IF NOT EXISTS portfolio_scans (
+    root TEXT PRIMARY KEY,
+    fingerprints_json TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS session_projects (
     session_id TEXT NOT NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -160,13 +212,23 @@ def _db_path() -> Path:
 
 async def init_db() -> None:
     async with aiosqlite.connect(_db_path()) as db:
+        # Readers never wait on a writer, so logging can't delay an answer.
+        await db.execute("PRAGMA journal_mode = WAL")
         await db.executescript(SCHEMA)
         # Idempotent column adds for existing DBs that pre-date these fields.
         await _ensure_columns(
             db,
             "sessions",
-            {"interview_type": "TEXT", "default_provider": "TEXT"},
+            {
+                "interview_type": "TEXT",
+                "default_provider": "TEXT",
+                "job_description": "TEXT",
+                "tailoring_json": "TEXT",
+            },
         )
+        # Set on projects made by the portfolio scan: which repo, at which commit.
+        await _ensure_columns(db, "projects", {"repo_path": "TEXT", "repo_fingerprint": "TEXT"})
+        await _ensure_columns(db, "usage_log", {"cache_read_tokens": "INTEGER"})
         await _ensure_columns(db, "qa_history", {"thread_id": "TEXT"})
         # Indexes that depend on migrated columns must run AFTER the
         # _ensure_columns step — see the comment in SCHEMA next to the
@@ -267,6 +329,7 @@ async def session_overview(limit: int = 20) -> list[dict[str, Any]]:
                    (s.resume_text IS NOT NULL AND length(s.resume_text) > 0) AS has_resume,
                    COALESCE(q.qa_count, 0) AS qa_count,
                    COALESCE(u.cost_usd, 0.0) AS cost_usd,
+                   COALESCE(u.tokens, 0) AS tokens_used,
                    MAX(s.created_at, COALESCE(q.last_at, 0), COALESCE(u.last_at, 0))
                        AS last_active_at
             FROM sessions s
@@ -275,7 +338,9 @@ async def session_overview(limit: int = 20) -> list[dict[str, Any]]:
                 FROM qa_history GROUP BY session_id
             ) q ON q.session_id = s.session_id
             LEFT JOIN (
-                SELECT session_id, SUM(cost_usd) AS cost_usd, MAX(created_at) AS last_at
+                SELECT session_id, SUM(cost_usd) AS cost_usd,
+                       SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
+                       MAX(created_at) AS last_at
                 FROM usage_log GROUP BY session_id
             ) u ON u.session_id = s.session_id
             ORDER BY last_active_at DESC
@@ -295,9 +360,11 @@ async def fork_session(source_id: str, new_id: str) -> bool:
             """
             INSERT INTO sessions (session_id, job_title, company, language,
                                   extra_instructions, resume_text,
-                                  interview_type, default_provider, created_at)
+                                  interview_type, default_provider,
+                                  job_description, tailoring_json, created_at)
             SELECT ?, job_title, company, language, extra_instructions,
-                   resume_text, interview_type, default_provider, ?
+                   resume_text, interview_type, default_provider,
+                   job_description, tailoring_json, ?
             FROM sessions WHERE session_id = ?
             """,
             (new_id, time.time(), source_id),
@@ -311,6 +378,29 @@ async def fork_session(source_id: str, new_id: str) -> bool:
             """,
             (new_id, source_id),
         )
+        await db.commit()
+        return True
+
+
+async def delete_session(session_id: str) -> bool:
+    """Remove a session and everything recorded under it. Attached projects
+    stay in the library; only the link goes. False when it doesn't exist."""
+    async with aiosqlite.connect(_db_path()) as db:
+        cursor = await db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        if cursor.rowcount == 0:
+            return False
+        for statement in (
+            "DELETE FROM qa_history WHERE session_id = ?",
+            "DELETE FROM usage_log WHERE session_id = ?",
+            "DELETE FROM coding_solutions WHERE session_id = ?",
+            "DELETE FROM coding_agent_traces WHERE session_id = ?",
+            "DELETE FROM session_projects WHERE session_id = ?",
+            "DELETE FROM transcript_entries WHERE session_id = ?",
+            "DELETE FROM latency_log WHERE session_id = ?",
+            "DELETE FROM session_reviews WHERE session_id = ?",
+            "DELETE FROM practice_attempts WHERE session_id = ?",
+        ):
+            await db.execute(statement, (session_id,))
         await db.commit()
         return True
 
@@ -521,14 +611,15 @@ async def log_usage(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     cost_usd: float | None = None,
+    cache_read_tokens: int | None = None,
 ) -> None:
     async with aiosqlite.connect(_db_path()) as db:
         await db.execute(
             """
             INSERT INTO usage_log (session_id, kind, provider, model,
                                    input_tokens, output_tokens, cost_usd,
-                                   created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                   cache_read_tokens, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -538,6 +629,7 @@ async def log_usage(
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                cache_read_tokens,
                 time.time(),
             ),
         )
@@ -550,7 +642,7 @@ async def log_usage(
 
 _PROJECT_COLUMNS = (
     "id, name, description, brief, brief_status, brief_error, brief_edited, "
-    "brief_model, created_at, updated_at"
+    "brief_model, created_at, updated_at, repo_path"
 )
 
 
@@ -628,6 +720,60 @@ async def update_project(project_id: str, **fields: Any) -> None:
         await db.execute(
             f"UPDATE projects SET {assignments}, updated_at = ? WHERE id = ?",
             (*cols.values(), time.time(), project_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def set_project_repo(project_id: str, path: str, fingerprint: str | None) -> None:
+    db = await _fk_conn()
+    try:
+        await db.execute(
+            "UPDATE projects SET repo_path = ?, repo_fingerprint = ? WHERE id = ?",
+            (path, fingerprint, project_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def projects_by_folder() -> dict[str, dict[str, Any]]:
+    """Folder path → the project holding it. A project the user made by hand
+    wins over one the portfolio scan made."""
+    db = await _fk_conn()
+    try:
+        async with db.execute(
+            """
+            SELECT p.id, p.repo_path, p.repo_fingerprint,
+                   COALESCE(p.repo_path, s.origin) AS folder
+            FROM projects p
+            LEFT JOIN project_sources s ON s.project_id = p.id AND s.kind = 'folder'
+            ORDER BY (p.repo_path IS NULL)
+            """
+        ) as cursor:
+            return {r["folder"]: dict(r) for r in await cursor.fetchall() if r["folder"]}
+    finally:
+        await db.close()
+
+
+async def get_portfolio_scan(root: str) -> dict[str, Any] | None:
+    db = await _fk_conn()
+    try:
+        async with db.execute("SELECT * FROM portfolio_scans WHERE root = ?", (root,)) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+    finally:
+        await db.close()
+
+
+async def save_portfolio_scan(root: str, fingerprints_json: str, summary: str) -> None:
+    db = await _fk_conn()
+    try:
+        await db.execute(
+            "INSERT OR REPLACE INTO portfolio_scans (root, fingerprints_json, summary, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (root, fingerprints_json, summary, time.time()),
         )
         await db.commit()
     finally:

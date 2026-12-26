@@ -24,6 +24,7 @@ SCAN_EXTRACTION_MAX_OUTPUT_TOKENS = max(EXTRACTION_MAX_OUTPUT_TOKENS, 6000)
 from app.redis_client import get_redis
 from app.services.claude_agent_auth import claude_available
 from app.services.claude_api import claude_vision
+from app.services.metering import meter, report_gemini, report_openai
 from app.services.usage import record_vision_call
 from app.settings import settings
 
@@ -193,34 +194,36 @@ async def extract_problem(
     output_tokens: int | None = None
     model_used = ""
     last_exc: Exception | None = None
-    for attempt, prov in enumerate(chain):
-        if attempt:
-            log.info(
-                "extraction.fallback",
-                reason="provider_failed",
-                prev=chain[attempt - 1],
-                next=prov,
-                session_id=session_id,
-            )
-        try:
-            if prov == "claude":
-                problem, output_tokens, model_used = await _extract_claude(
-                    images, session_id, model=claude_model
+    # One meter for the whole chain: a failed attempt can still be billed.
+    with meter() as usage:
+        for attempt, prov in enumerate(chain):
+            if attempt:
+                log.info(
+                    "extraction.fallback",
+                    reason="provider_failed",
+                    prev=chain[attempt - 1],
+                    next=prov,
+                    session_id=session_id,
                 )
-            elif prov == "openai":
-                problem, output_tokens, model_used = await _extract_openai(images)
-            else:
-                problem, output_tokens, model_used = await _extract_gemini(images)
-            chosen = prov
-            break
-        except Exception as exc:  # try the next provider
-            last_exc = exc
-            log.warning(
-                "extraction.provider_failed",
-                provider=prov,
-                error=str(exc)[:200],
-                session_id=session_id,
-            )
+            try:
+                if prov == "claude":
+                    problem, output_tokens, model_used = await _extract_claude(
+                        images, session_id, model=claude_model
+                    )
+                elif prov == "openai":
+                    problem, output_tokens, model_used = await _extract_openai(images)
+                else:
+                    problem, output_tokens, model_used = await _extract_gemini(images)
+                chosen = prov
+                break
+            except Exception as exc:  # try the next provider
+                last_exc = exc
+                log.warning(
+                    "extraction.provider_failed",
+                    provider=prov,
+                    error=str(exc)[:200],
+                    session_id=session_id,
+                )
     if problem is None:
         raise last_exc if last_exc is not None else RuntimeError("no vision provider available")
     elapsed_ms = int((time.time() - t0) * 1000)
@@ -230,6 +233,7 @@ async def extract_problem(
         provider=chosen,
         model=model_used,
         output_tokens=output_tokens,
+        usage=usage,
     )
 
     log.info(
@@ -282,8 +286,9 @@ async def _extract_gemini(image_bytes: bytes | list[bytes]) -> tuple[ExtractedPr
             response_mime_type="application/json",
         ),
     )
-    problem = _parse_extraction_json(response.text or "")
     usage = getattr(response, "usage_metadata", None)
+    report_gemini(usage)
+    problem = _parse_extraction_json(response.text or "")
     output_tokens = int(getattr(usage, "candidates_token_count", 0) or 0) if usage else None
     return problem, output_tokens, model
 
@@ -396,6 +401,7 @@ async def _extract_openai(image_bytes: bytes | list[bytes]) -> tuple[ExtractedPr
             max_tokens=max_output_tokens,
             response_format=_StrictExtraction,
         )
+        report_openai(parsed_response.usage)
         message = parsed_response.choices[0].message
         if message.refusal:
             raise RuntimeError(f"openai vision refusal: {message.refusal[:200]}")
@@ -416,6 +422,7 @@ async def _extract_openai(image_bytes: bytes | list[bytes]) -> tuple[ExtractedPr
         max_tokens=max_output_tokens,
         response_format={"type": "json_object"},
     )
+    report_openai(response.usage)
     if not response.choices:
         raise RuntimeError("empty openai vision response")
     text = response.choices[0].message.content or ""

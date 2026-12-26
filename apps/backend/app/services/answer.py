@@ -26,6 +26,7 @@ from app.services.claude_api import (
     image_media_type,
     stream_claude_api,
 )
+from app.services.metering import report_gemini, report_openai
 from app.settings import settings
 
 Provider = Literal["gemini", "openai", "deepseek", "claude"]
@@ -211,10 +212,16 @@ async def _stream_gemini(system: str, user: str) -> AsyncIterator[str]:
             thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
         ),
     )
-    async for chunk in stream:
-        text = getattr(chunk, "text", None)
-        if text:
-            yield text
+    last_usage = None
+    try:
+        async for chunk in stream:
+            # Running totals; the last chunk has the final numbers.
+            last_usage = getattr(chunk, "usage_metadata", None) or last_usage
+            text = getattr(chunk, "text", None)
+            if text:
+                yield text
+    finally:
+        report_gemini(last_usage)
 
 
 async def _stream_openai(
@@ -229,10 +236,13 @@ async def _stream_openai(
         model=settings.openai_model,
         messages=_openai_messages(system, user, prior),
         stream=True,
+        stream_options={"include_usage": True},
         temperature=0.4,
         max_tokens=1500,
     )
     async for chunk in stream:
+        if chunk.usage:
+            report_openai(chunk.usage)
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta
@@ -341,10 +351,13 @@ async def _stream_deepseek(
         model=settings.deepseek_model,
         messages=_openai_messages(system, user, prior),
         stream=True,
+        stream_options={"include_usage": True},
         temperature=0.4,
         max_tokens=1500,
     )
     async for chunk in stream:
+        if chunk.usage:
+            report_openai(chunk.usage)
         if not chunk.choices:
             continue
         delta = chunk.choices[0].delta

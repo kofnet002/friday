@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from app.db import (
     append_qa,
+    delete_session,
     fork_session,
     get_session,
     latest_session,
@@ -22,9 +23,13 @@ from app.db import (
     session_usage_summary,
     upsert_session,
 )
-from app.redis_client import recent_transcript_entries
+from app.logging import log
+from app.redis_client import delete_session_state
+from app.services import portfolio_session
 from app.services.limits import audio_minutes_by_session, check_audio_budget
+from app.services.timings import timing_summary
 from app.settings import settings
+from app.transcripts import recent_transcript_entries
 
 router = APIRouter(prefix="/api/sessions")
 
@@ -52,6 +57,28 @@ async def create_session(payload: CreateSessionPayload) -> dict[str, Any]:
     )
     row = await get_session(payload.session_id)
     return {"ok": True, "session": row}
+
+
+class FromProjectsPayload(BaseModel):
+    path: str = "~/Documents/projects"
+    job_title: str | None = None
+
+
+@router.post("/from-projects")
+async def create_from_projects(payload: FromProjectsPayload) -> dict[str, Any]:
+    """New session whose context is a fresh scan of a projects folder,
+    summarised by one model call."""
+    if portfolio_session.is_busy():
+        raise HTTPException(status_code=409, detail="a projects scan is already running")
+    try:
+        return await portfolio_session.create_session_from_projects(
+            payload.path, job_title=payload.job_title
+        )
+    except portfolio_session.PortfolioError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:  # model/transport failure: nothing was saved
+        log.warning("portfolio.failed", error=str(exc))
+        raise HTTPException(status_code=502, detail=f"summary failed: {exc}") from exc
 
 
 @router.patch("/{session_id}")
@@ -88,6 +115,7 @@ async def get_sessions_overview(limit: int = 20) -> dict[str, Any]:
         r["audio_minutes_used"] = round(audio.get(r["session_id"], 0.0), 2)
     return {
         "sessions": rows,
+        "token_limit": settings.session_token_limit,
         "audio_minutes_limit": float(settings.session_audio_minute_limit),
     }
 
@@ -100,6 +128,12 @@ async def fork(session_id: str) -> dict[str, Any]:
     if not await fork_session(session_id, new_id):
         raise HTTPException(status_code=404, detail="session not found")
     return {"session_id": new_id}
+
+
+@router.get("/speed")
+async def answer_speed(days: int = 30, session_id: str | None = None) -> dict[str, Any]:
+    """How long answers took, per model."""
+    return {"rows": await timing_summary(min(max(1, days), 365), session_id)}
 
 
 @router.get("/latest")
@@ -145,6 +179,18 @@ async def get_session_detail(session_id: str) -> dict[str, Any]:
     }
 
 
+@router.delete("/{session_id}")
+async def remove_session(session_id: str) -> dict[str, Any]:
+    """Permanently delete a session with its history, usage and transcript."""
+    if not await delete_session(session_id):
+        raise HTTPException(status_code=404, detail="session not found")
+    try:
+        await delete_session_state(session_id)
+    except Exception as exc:  # the saved session is already gone
+        log.warning("session.redis_cleanup_failed", session_id=session_id, error=str(exc))
+    return {"ok": True}
+
+
 @router.get("/{session_id}/export")
 async def export_session(session_id: str) -> StreamingResponse:
     row = await get_session(session_id)
@@ -154,7 +200,8 @@ async def export_session(session_id: str) -> StreamingResponse:
     qa = await list_qa(session_id, limit=500)
     coding = await list_coding_solutions(session_id, limit=500)
     usage = await session_usage_summary(session_id)
-    transcript = await recent_transcript_entries(session_id, window_seconds=24 * 60 * 60)
+    # The whole transcript, however old the session is.
+    transcript = await recent_transcript_entries(session_id, window_seconds=float("inf"))
 
     md = _render_markdown(row, qa, coding, usage, transcript)
     filename = f"friday-session-{session_id[:8]}.md"

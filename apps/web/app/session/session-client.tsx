@@ -1,33 +1,9 @@
 'use client';
 
 import * as Popover from '@radix-ui/react-popover';
-import {
-  forwardRef,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import {
-  ChevronDown,
-  ChevronUp,
-  Download,
-  Eraser,
-  Keyboard,
-  Loader2,
-  MoreVertical,
-  Move,
-  Pause,
-  Play,
-  RotateCcw,
-  ShieldAlert,
-  ShieldCheck,
-  Square,
-  X,
-} from 'lucide-react';
+import { ChevronDown, ChevronUp, Move, RotateCcw, ShieldAlert, X } from 'lucide-react';
 import type {
   AnswerMessage,
   AnswerProvider,
@@ -82,7 +58,7 @@ import {
 
 import { AssistPanel, type AssistView } from './assist-panel';
 import { SetupForm } from '../setup/setup-form';
-import { AnswerPanel, AudioBudgetPill, type AnswerStatus, type AudioUsage } from './answer-panel';
+import { AnswerPanel, type AudioUsage } from './answer-panel';
 import {
   CodingPanel,
   type AgentSessionStats,
@@ -91,76 +67,32 @@ import {
   type CodingScratchState,
 } from './coding-panel';
 import { FeatureBar, SECONDARY_FEATURES, getFeatureWidth, type FeatureKey } from './feature-bar';
-import { AttachedProjectChips, ProjectBriefModal } from './project-chips';
+import { OverflowMenu } from './overflow-menu';
+import { PracticePanel } from './practice-panel';
+import { ProjectBriefModal } from './project-chips';
+import { TOKEN_WARN_RATIO, TokenBudgetPill } from './session-badges';
+import { CaptureCluster, ClusterDivider, DesktopToast, FridayMark } from './session-chrome';
+import { extractFirstCodeBlock, formatElapsed } from './session-format';
+import { HistoryList, ModalShell, SettingsBody, ShortcutsModal } from './session-modals';
 import {
-  ConnectionPill,
-  HistoryList,
-  ModalShell,
-  SettingsBody,
-  ShortcutsModal,
-} from './session-modals';
+  EMPTY_INTERIMS,
+  type AnswerEntry,
+  type Interims,
+  type PendingAnswer,
+  type Status,
+  type TranscriptLine,
+  type TranscriptSource,
+} from './session-types';
+import { SessionReviewCard } from './session-review';
+import { Transcript } from './transcript';
+import { useClickThrough, useDropZones } from './use-desktop-window';
 
 const MAX_CODING_TABS = 3;
-
-type Status = 'idle' | 'starting' | 'recording' | 'paused' | 'error';
-
-interface AnswerEntry {
-  id: string;
-  /** Multi-turn thread — first message is always a user turn (the original
-   *  question), and the conversation alternates from there. `question` and
-   *  `answer` are derived caches over this array; everything that needs the
-   *  full thread (follow-ups, persistence) reads `messages` directly. */
-  messages: AnswerMessage[];
-  /** Stable identifier shared by every turn in this thread. Sent on each WS
-   *  payload so the backend can persist follow-ups against the same row
-   *  group in qa_history (idx_qa_thread). */
-  threadId: string;
-  /** First user message, cached for the panel header and history list. */
-  question: string;
-  /** Most recent assistant content. Tokens stream into this as they arrive
-   *  AND into messages[messages.length-1].content so the two stay in sync.
-   *  Cached separately so panel re-renders are cheap. */
-  answer: string;
-  status: AnswerStatus;
-  error: string | null;
-  marked: boolean;
-  createdAt: number;
-  /** Answers a question read off the screen. Shown in the Screen tab;
-   *  everything else (spoken / typed) is shown in AI Help. */
-  fromScreen?: boolean;
-}
-
-type TranscriptSource = 'interviewer' | 'candidate';
-
-/** One finalized transcript line. `source` is set on the dual-stream path
- *  (system audio = interviewer, mic = candidate); null on single-stream. */
-interface TranscriptLine {
-  text: string;
-  source: TranscriptSource | null;
-  /** This interviewer line produced a detected question. */
-  asked?: boolean;
-}
-
-type Interims = Record<TranscriptSource, string>;
-const EMPTY_INTERIMS: Interims = { interviewer: '', candidate: '' };
-
-/** A speculative answer: started when the interviewer *probably* finished a
- *  question (question_candidate), streaming into a hidden entry until the
- *  backend confirms (question_detected with the same candidate_id) or
- *  retracts it. `targetId` is set for a follow-up into an existing thread. */
-interface PendingAnswer {
-  candidateId: string;
-  entry: AnswerEntry;
-  targetId: string | null;
-  streaming: boolean;
-}
 
 // Capture the candidate's mic alongside system audio. The backend uses it
 // to tell the interviewer has finished (the candidate started answering)
 // and as context for follow-ups; it's echo-cancelled in the helper.
 const CAPTURE_MIC = true;
-
-const AUTOSCROLL_THRESHOLD_PX = 48;
 
 // The three scratch coding modes. Carved out as a type alias because
 // codingScratchByMode keys against this set. `solve` uses tabs, and `agent`
@@ -344,6 +276,8 @@ export function SessionClient() {
 
   // Active feature popover (null = no popover open, transcript visible behind)
   const [activeFeature, setActiveFeature] = useState<FeatureKey | null>(null);
+  const practisingRef = useRef(false);
+  practisingRef.current = activeFeature === 'practice';
   const [assistView, setAssistView] = useState<AssistView>('answers');
 
   // Recording timer
@@ -540,99 +474,8 @@ export function SessionClient() {
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [shieldOpen]);
 
-  // Click-through routing: by default the Electron window ignores mouse
-  // events so the desktop underneath stays clickable. While the cursor is
-  // over any [data-interactive] surface (the bar, popovers, modals,
-  // dropdowns) we flip the window to capture events. A small debounce on
-  // the "leave" side bridges the visual gap between the bar and the
-  // popover so brief gap-crossings don't drop interactivity mid-action.
-  useEffect(() => {
-    if (!inElectron) return;
-    const api = window.friday?.appWindow;
-    if (!api?.setInteractive) return;
-
-    let lastInteractive = false;
-    let pointerHeld = false;
-    let leaveTimer: number | null = null;
-
-    const apply = (next: boolean) => {
-      if (next === lastInteractive) return;
-      lastInteractive = next;
-      void api.setInteractive(next);
-    };
-
-    const evaluate = (clientX: number, clientY: number) => {
-      const el = document.elementFromPoint(clientX, clientY) as HTMLElement | null;
-      const wantsInteractive = !!el?.closest('[data-interactive="true"]');
-      if (leaveTimer !== null) {
-        window.clearTimeout(leaveTimer);
-        leaveTimer = null;
-      }
-      if (wantsInteractive) {
-        apply(true);
-        return;
-      }
-      if (pointerHeld) return;
-      leaveTimer = window.setTimeout(() => {
-        leaveTimer = null;
-        apply(false);
-      }, 120);
-    };
-
-    const onMove = (e: MouseEvent) => evaluate(e.clientX, e.clientY);
-    const onDown = (e: MouseEvent) => {
-      pointerHeld = true;
-      evaluate(e.clientX, e.clientY);
-    };
-    const onUp = (e: MouseEvent) => {
-      pointerHeld = false;
-      evaluate(e.clientX, e.clientY);
-    };
-
-    window.addEventListener('mousemove', onMove);
-    window.addEventListener('mousedown', onDown);
-    window.addEventListener('mouseup', onUp);
-    return () => {
-      window.removeEventListener('mousemove', onMove);
-      window.removeEventListener('mousedown', onDown);
-      window.removeEventListener('mouseup', onUp);
-      if (leaveTimer !== null) window.clearTimeout(leaveTimer);
-      void api.setInteractive(false);
-    };
-  }, [inElectron]);
-
-  // Drop zones: while Setup is open, tell the desktop shell where files and
-  // folders can be dropped. A drag from Finder sends no mouse moves to a
-  // click-through window, so the hover routing above never flips it; the
-  // shell polls the cursor against these rects instead.
-  useEffect(() => {
-    const setZones = window.friday?.appWindow?.setDropZones;
-    if (!inElectron || !setZones || activeFeature !== 'setup') return;
-    let last = '';
-    const report = () => {
-      const rects = Array.from(document.querySelectorAll<HTMLElement>('[data-drop-zone="true"]'))
-        .map((el) => el.getBoundingClientRect())
-        .filter((r) => r.width > 0 && r.height > 0)
-        .map((r) => ({
-          x: Math.round(r.left),
-          y: Math.round(r.top),
-          width: Math.round(r.width),
-          height: Math.round(r.height),
-        }));
-      const key = JSON.stringify(rects);
-      if (key === last) return;
-      last = key;
-      void setZones(rects);
-    };
-    report();
-    // The popover animates in, can be resized and grows with its content;
-    // re-measuring is cheap and only sends IPC when a rect changed.
-    const id = window.setInterval(report, 250);
-    return () => {
-      window.clearInterval(id);
-      void setZones([]);
-    };
-  }, [inElectron, activeFeature]);
+  useClickThrough(inElectron);
+  useDropZones(inElectron, activeFeature === 'setup');
 
   // ─── answer WS message handling ────────────────────────────────────────────
   const updateEntry = useCallback(
@@ -804,6 +647,12 @@ export function SessionClient() {
     if (msg.type === 'qd_dedup') {
       setQdDedupAt(Date.now());
       return;
+    }
+    if (
+      practisingRef.current &&
+      (msg.type === 'question_candidate' || msg.type === 'question_detected')
+    ) {
+      return; // Friday must not answer its own practice question.
     }
     if (msg.type === 'question_candidate') {
       if (suppressAutoQuestion(msg.question)) return;
@@ -1675,8 +1524,11 @@ export function SessionClient() {
     setStatus('recording');
     // Open the unified workspace as soon as audio starts so the user can
     // see transcript + answers without an extra click.
-    setAssistView('answers');
-    setActiveFeature('assist');
+    // Practice listens from its own panel, so leave that one open.
+    if (!practisingRef.current) {
+      setAssistView('answers');
+      setActiveFeature('assist');
+    }
     return true;
   };
 
@@ -2228,6 +2080,11 @@ export function SessionClient() {
     }
   }, [entries, refreshHistory, refreshUsage]);
 
+  // A reopened or switched session has history from before this window.
+  useEffect(() => {
+    if (activeFeature === 'history') void refreshHistory();
+  }, [activeFeature, refreshHistory]);
+
   // Refresh usage when a coding solution finishes streaming, and once on
   // initial session id resolution so the pill shows last-known total.
   const refreshedCodingIdsRef = useRef<Set<string>>(new Set());
@@ -2457,7 +2314,25 @@ export function SessionClient() {
       );
     }
     if (key === 'history') {
-      return <HistoryList qa={history} loading={historyLoading} onExport={exportSession} />;
+      return (
+        <>
+          <SessionReviewCard sessionId={sessionId} qaCount={history.length} />
+          <HistoryList qa={history} loading={historyLoading} onExport={exportSession} />
+        </>
+      );
+    }
+    if (key === 'practice') {
+      return (
+        <PracticePanel
+          sessionId={sessionId}
+          finals={finals}
+          partial={interims.candidate}
+          listening={status === 'recording'}
+          onListen={start}
+          onStopListening={stop}
+          onClose={() => setActiveFeature(null)}
+        />
+      );
     }
     if (key === 'settings') {
       return (
@@ -2475,6 +2350,12 @@ export function SessionClient() {
     }
     return null;
   };
+
+  const tokensUsed = usage ? usage.total_input_tokens + usage.total_output_tokens : 0;
+  const tokensNearlySpent =
+    !privacyMode &&
+    Boolean(usage?.token_limit) &&
+    tokensUsed >= TOKEN_WARN_RATIO * usage!.token_limit!;
 
   return (
     <div className="pointer-events-none mx-auto flex w-fit max-w-full flex-col items-center gap-2 px-3 py-3">
@@ -2530,6 +2411,12 @@ export function SessionClient() {
                 />
               </span>
             </span>
+
+            {/* Nearly out of tokens: Friday stops answering at the limit, so
+                say so on the bar before it happens. */}
+            {tokensNearlySpent && usage?.token_limit ? (
+              <TokenBudgetPill used={tokensUsed} limit={usage.token_limit} />
+            ) : null}
 
             {/* Hero features collapse away so the minimal bar is just
                 brand + capture + trailing controls. */}
@@ -2685,7 +2572,8 @@ export function SessionClient() {
               onOpenAutoFocus={(e) => e.preventDefault()}
               onInteractOutside={(e) => {
                 const target = e.target as HTMLElement | null;
-                if (target?.closest('[data-feature-trigger]')) {
+                // A stray click must not throw away a practice answer.
+                if (activeFeature === 'practice' || target?.closest('[data-feature-trigger]')) {
                   e.preventDefault();
                 }
               }}
@@ -2772,865 +2660,3 @@ export function SessionClient() {
 // FridayMark — the Owl mascot. Pairs with the "Friday" wordmark in the brand
 // cluster, the home hero, the favicon, and the macOS app icon. The /mascots
 // page keeps Owl/Bat/Fox drafts side by side for the record.
-function FridayMark({ className }: { className?: string }) {
-  return (
-    <svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg" className={className} aria-hidden>
-      <path d="M14 16 Q12 4 22 8 L20 20 Z" fill="#075985" />
-      <path d="M50 16 Q52 4 42 8 L44 20 Z" fill="#075985" />
-      <ellipse cx="32" cy="36" rx="20" ry="22" fill="#0284c7" />
-      <ellipse cx="32" cy="42" rx="11" ry="14" fill="#7dd3fc" />
-      <circle cx="23" cy="28" r="10" fill="#f0f9ff" />
-      <circle cx="41" cy="28" r="10" fill="#f0f9ff" />
-      <circle cx="23" cy="28" r="6" fill="#0c4a6e" />
-      <circle cx="41" cy="28" r="6" fill="#0c4a6e" />
-      <circle cx="23" cy="28" r="3" fill="#1e293b" />
-      <circle cx="41" cy="28" r="3" fill="#1e293b" />
-      <circle cx="24.5" cy="26.5" r="1.2" fill="white" />
-      <circle cx="42.5" cy="26.5" r="1.2" fill="white" />
-      <path d="M29 34 L35 34 L32 40 Z" fill="#f59e0b" />
-      <path d="M14 36 Q10 44 14 50 Q18 46 16 40 Z" fill="#075985" />
-      <path d="M50 36 Q54 44 50 50 Q46 46 48 40 Z" fill="#075985" />
-    </svg>
-  );
-}
-
-function CaptureCluster({
-  status,
-  screenActive,
-  elapsedDisplay,
-  onPause,
-  onResume,
-  onStop,
-}: {
-  status: Status;
-  screenActive: boolean;
-  elapsedDisplay: string;
-  onPause: () => void;
-  onResume: () => void;
-  onStop: () => void;
-}) {
-  const isRecording = status === 'recording';
-  const isPaused = status === 'paused';
-  const isLive = isRecording || isPaused;
-  const isStarting = status === 'starting';
-  const captureName = screenActive ? 'Assist' : 'listening';
-
-  if (!isLive) {
-    // Idle: nothing here — the session is started from the AI Help panel's
-    // Start button. We still surface a small "Starting…" indicator so the user
-    // gets feedback while the WS handshake / Deepgram connection comes up.
-    if (!isStarting) return null;
-    return (
-      <span
-        className={cn(
-          'inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium',
-          'border-sky-300/60 bg-sky-500/10 text-sky-700 dark:border-sky-500/40 dark:text-sky-300',
-        )}
-        aria-label="Starting"
-        title="Starting…"
-      >
-        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden />
-        <span>Starting…</span>
-      </span>
-    );
-  }
-
-  // Live (recording or paused) — segmented pill: timer · pause/resume · stop.
-  // Tint encodes status (red = recording, amber = paused). Pause stays on the
-  // bar so the user can pause without opening the overflow menu.
-  const tone = isRecording
-    ? {
-        wrap: 'border-red-400/40 bg-red-500/10 dark:border-red-500/40',
-        text: 'text-red-700 dark:text-red-300',
-        dot: 'animate-pulse bg-red-500',
-        primaryHover: 'hover:bg-red-500/20',
-      }
-    : {
-        wrap: 'border-amber-400/40 bg-amber-500/10 dark:border-amber-500/40',
-        text: 'text-amber-700 dark:text-amber-300',
-        dot: 'bg-amber-500',
-        primaryHover: 'hover:bg-amber-500/20',
-      };
-
-  return (
-    <div
-      className={cn('inline-flex h-8 items-center gap-0.5 rounded-full border p-0.5', tone.wrap)}
-      role="group"
-      aria-label={isRecording ? `${captureName} active` : `${captureName} paused`}
-    >
-      <span
-        className={cn(
-          'flex items-center gap-1.5 px-2 font-mono text-[11px] tabular-nums',
-          tone.text,
-        )}
-      >
-        <span className={cn('h-1.5 w-1.5 rounded-full', tone.dot)} aria-hidden />
-        {elapsedDisplay}
-      </span>
-      <button
-        type="button"
-        onClick={isRecording ? onPause : onResume}
-        aria-label={isRecording ? `Pause ${captureName}` : `Resume ${captureName}`}
-        title={isRecording ? `Pause ${captureName}` : `Resume ${captureName}`}
-        className={cn(
-          'flex h-6 w-6 items-center justify-center rounded-full transition-colors',
-          tone.text,
-          tone.primaryHover,
-        )}
-      >
-        {isRecording ? (
-          <Pause className="h-3 w-3" aria-hidden />
-        ) : (
-          <Play className="h-3 w-3" aria-hidden />
-        )}
-      </button>
-      <button
-        type="button"
-        onClick={onStop}
-        aria-label="Stop"
-        title="Stop"
-        className={cn(
-          'flex h-6 w-6 items-center justify-center rounded-full transition-colors',
-          'text-neutral-700 hover:bg-neutral-200/70 dark:text-neutral-300 dark:hover:bg-white/10',
-        )}
-      >
-        <Square className="h-3 w-3" aria-hidden />
-      </button>
-    </div>
-  );
-}
-
-// Pull the first fenced code block (```lang … ```) from a Markdown
-// response. Falls back to the full string if no fence is found — better
-// to send something than nothing.
-function extractFirstCodeBlock(markdown: string): string {
-  const fence = markdown.match(/```[a-zA-Z+#]*\n([\s\S]*?)```/);
-  return (fence?.[1] ?? markdown).trim();
-}
-
-function formatElapsed(ms: number): string {
-  const totalSeconds = Math.floor(ms / 1000);
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}:${seconds.toString().padStart(2, '0')}`;
-}
-
-const StealthIndicator = forwardRef<
-  HTMLDivElement,
-  {
-    desktopStatus: FridayWindowStatus | null;
-    stealthMode: boolean;
-    open: boolean;
-    onToggle: () => void;
-  }
->(function StealthIndicator({ desktopStatus, stealthMode, open, onToggle }, ref) {
-  const screenShareProtected = Boolean(
-    desktopStatus?.stealth.contentProtection &&
-    (desktopStatus.stealth.nativeApplied || !desktopStatus.stealth.nativeSupported),
-  );
-  const tone = stealthMode
-    ? 'border-emerald-300 bg-emerald-500/10 text-emerald-700 dark:border-emerald-700 dark:text-emerald-400'
-    : 'border-red-300 bg-red-500/10 text-red-700 dark:border-red-800 dark:text-red-400';
-
-  return (
-    <div ref={ref} className="relative">
-      <button
-        type="button"
-        onClick={onToggle}
-        className={cn(
-          'inline-flex h-8 w-8 items-center justify-center rounded-full border transition-colors',
-          tone,
-        )}
-        aria-label="Stealth status"
-        title={stealthMode ? 'Stealth active' : 'Stealth disabled'}
-      >
-        {stealthMode ? <ShieldCheck className="h-4 w-4" /> : <ShieldAlert className="h-4 w-4" />}
-      </button>
-      {open ? (
-        <div className="absolute right-0 top-10 z-40 w-72 rounded-xl border border-neutral-200 bg-white/95 p-3 shadow-xl backdrop-blur dark:border-neutral-800 dark:bg-neutral-900/95">
-          <div className="flex items-center gap-2">
-            {stealthMode ? (
-              <ShieldCheck className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
-            ) : (
-              <ShieldAlert className="h-4 w-4 text-red-600 dark:text-red-400" />
-            )}
-            <div className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">
-              Stealth status
-            </div>
-          </div>
-          <div className="mt-3 space-y-2 text-xs text-neutral-600 dark:text-neutral-300">
-            <StatusRow
-              label="Screen-share protection"
-              value={screenShareProtected ? 'Active' : 'Reduced'}
-              tone={screenShareProtected ? 'good' : 'bad'}
-            />
-            <StatusRow
-              label="Dock hidden"
-              value={desktopStatus?.dockHidden ? 'Yes' : 'No'}
-              tone={desktopStatus?.dockHidden ? 'good' : 'bad'}
-            />
-            <StatusRow
-              label="Always on top"
-              value={desktopStatus?.preferences.alwaysOnTop ? 'Yes' : 'No'}
-              tone={desktopStatus?.preferences.alwaysOnTop ? 'good' : 'bad'}
-            />
-            <StatusRow
-              label="Current opacity"
-              value={desktopStatus ? `${Math.round(desktopStatus.opacity * 100)}%` : '—'}
-            />
-            <StatusRow
-              label="Accessory app"
-              value={desktopStatus?.accessoryApp ? 'Yes' : 'No'}
-              tone={desktopStatus?.accessoryApp ? 'good' : 'bad'}
-            />
-            {desktopStatus?.redisAvailable !== null &&
-            desktopStatus?.redisAvailable !== undefined ? (
-              <StatusRow
-                label="Redis session context"
-                value={desktopStatus.redisAvailable ? 'Available' : 'Unavailable · reduced context'}
-                tone={desktopStatus.redisAvailable ? 'good' : 'bad'}
-              />
-            ) : null}
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-});
-
-function StatusRow({
-  label,
-  value,
-  tone,
-}: {
-  label: string;
-  value: string;
-  tone?: 'good' | 'bad';
-}) {
-  return (
-    <div className="flex items-center justify-between gap-3">
-      <span>{label}</span>
-      <span
-        className={cn(
-          'font-medium',
-          tone === 'good' && 'text-emerald-700 dark:text-emerald-400',
-          tone === 'bad' && 'text-red-700 dark:text-red-400',
-        )}
-      >
-        {value}
-      </span>
-    </div>
-  );
-}
-
-function DesktopToast({ message }: { message: string }) {
-  return (
-    <div className="pointer-events-none fixed right-6 top-16 z-[90] rounded-full border border-neutral-200 bg-white/90 px-3 py-1.5 text-xs font-medium text-neutral-700 shadow-lg backdrop-blur dark:border-neutral-800 dark:bg-neutral-900/90 dark:text-neutral-200">
-      {message}
-    </div>
-  );
-}
-
-function ClusterDivider() {
-  return (
-    <span
-      aria-hidden
-      className="hidden h-5 w-px bg-neutral-300/60 dark:bg-white/10 sm:inline-block"
-    />
-  );
-}
-
-// Descriptive session-cost pill: shows running USD spend + an itemized
-// breakdown by call-kind on hover. Pulls from /api/sessions/{id}/usage,
-// which aggregates the usage_log table. Tones scale with cost so a runaway
-// session is visible at a glance.
-function CostPill({ usage }: { usage: SessionUsageSummary | null }) {
-  if (!usage) {
-    return (
-      <div
-        className="flex items-center gap-1.5 rounded-full bg-neutral-100 px-2 py-1 font-mono text-[10px] text-neutral-500 dark:bg-neutral-800/80 dark:text-neutral-500"
-        title="No LLM calls yet this session"
-      >
-        <span className="h-1.5 w-1.5 rounded-full bg-neutral-400" />
-        <span>$0.0000</span>
-      </div>
-    );
-  }
-  const total = usage.total_cost_usd ?? 0;
-  // Tone thresholds tuned to typical usage: <$0.05 = green (cheap), <$0.50
-  // = amber (heavy session), >$0.50 = red (probably runaway coding mode).
-  const tone =
-    total < 0.05
-      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-      : total < 0.5
-        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
-        : 'bg-red-500/15 text-red-700 dark:text-red-400';
-  const dot = total < 0.05 ? 'bg-emerald-500' : total < 0.5 ? 'bg-amber-500' : 'bg-red-500';
-
-  // Multi-line tooltip with per-row breakdown so the user can see *what's*
-  // costing them without opening the export.
-  const breakdown = usage.rows
-    .map((r) => {
-      const cost = r.cost_usd ?? 0;
-      const label = `${r.kind}${r.model ? ` · ${r.model}` : ''}`;
-      return `${label}: ${r.calls}× → $${cost.toFixed(4)}`;
-    })
-    .join('\n');
-  const tooltip = [
-    `Session spend: $${total.toFixed(4)}`,
-    `${usage.total_calls} LLM calls (${usage.total_input_tokens.toLocaleString()} in / ${usage.total_output_tokens.toLocaleString()} out tokens)`,
-    breakdown ? '' : null,
-    breakdown || null,
-  ]
-    .filter((s): s is string => s !== null)
-    .join('\n');
-
-  // Display formatting: keep 4 decimals while cheap so $0.0023 reads cleanly,
-  // 2 decimals once we cross a cent so totals stay scannable.
-  const displayCost = total >= 0.01 ? `$${total.toFixed(2)}` : `$${total.toFixed(4)}`;
-
-  return (
-    <div
-      className={cn('flex items-center gap-1.5 rounded-full px-2 py-1 font-mono text-[10px]', tone)}
-      title={tooltip}
-      aria-label={`Session cost ${displayCost} across ${usage.total_calls} calls`}
-    >
-      <span className={cn('h-1.5 w-1.5 rounded-full', dot)} />
-      <span>{displayCost}</span>
-      <span className="text-neutral-500 dark:text-neutral-400">·</span>
-      <span>{usage.total_calls}</span>
-      <span className="uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
-        {usage.total_calls === 1 ? 'call' : 'calls'}
-      </span>
-    </div>
-  );
-}
-
-function LatencyBadge({ ms }: { ms: number | null }) {
-  if (ms === null) return null;
-  const tone =
-    ms < 500
-      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-      : ms < 1000
-        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
-        : 'bg-red-500/15 text-red-700 dark:text-red-400';
-  const dot = ms < 500 ? 'bg-emerald-500' : ms < 1000 ? 'bg-amber-500' : 'bg-red-500';
-  return (
-    <div className={cn('flex items-center gap-1.5 rounded-full px-2 py-1', tone)}>
-      <span className={cn('h-1.5 w-1.5 rounded-full', dot)} />
-      <span className="font-mono">{Math.round(ms)} ms</span>
-    </div>
-  );
-}
-
-// Answer-stream latency, tagged with the effective provider (which can
-// differ from the user's selection after auto-fallback). Hovering shows
-// the per-provider history so you can compare Gemini vs OpenAI etc.
-// Thresholds intentionally higher than transcribe latency — answer
-// generation is bound by model latency (1–10s typical), not network.
-function AnswerLatencyBadge({
-  ms,
-  provider,
-  byProvider,
-}: {
-  ms: number;
-  provider: AnswerProvider;
-  byProvider: Partial<Record<AnswerProvider, number>>;
-}) {
-  const tone =
-    ms < 1500
-      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400'
-      : ms < 4000
-        ? 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
-        : 'bg-red-500/15 text-red-700 dark:text-red-400';
-  const dot = ms < 1500 ? 'bg-emerald-500' : ms < 4000 ? 'bg-amber-500' : 'bg-red-500';
-  const shortName: Record<AnswerProvider, string> = {
-    gemini: 'gem',
-    openai: 'gpt',
-    deepseek: 'ds',
-    claude: 'cla',
-  };
-  // Tooltip: list every provider we've seen with their most recent
-  // elapsed_ms. Useful when comparing providers or debugging slow runs.
-  const tooltip = (Object.keys(byProvider) as AnswerProvider[])
-    .map((p) => `${p}: ${Math.round(byProvider[p] ?? 0)} ms`)
-    .join('\n');
-  return (
-    <div
-      className={cn('flex items-center gap-1.5 rounded-full px-2 py-1', tone)}
-      title={tooltip || undefined}
-    >
-      <span className={cn('h-1.5 w-1.5 rounded-full', dot)} />
-      <span className="font-mono">
-        {shortName[provider]} · {Math.round(ms)} ms
-      </span>
-    </div>
-  );
-}
-
-// Overflow menu — Parakeet's ⋮ trigger. Holds the secondary chrome that
-// used to live on the second utility row: stealth status, connection pills,
-// latency, cost, session id, the non-hero features (Setup, History,
-// Settings), and the trio of session actions (clear, shortcuts, export).
-//
-// Built on a manual relative+absolute container rather than Radix Popover.
-// We used to nest a Popover.Root here inside the feature Popover.Root's
-// Anchor; that combination would silently swallow secondary-feature opens
-// (Setup / History / Settings would not surface their popover when picked
-// from inside the overflow). Plain divs sidestep the issue entirely.
-function OverflowMenu({
-  open,
-  onOpenChange,
-  desktopStatus,
-  stealthMode,
-  shieldOpen,
-  onShieldToggle,
-  transcribeStatus,
-  answerConnected,
-  codingConnected,
-  latencyMs,
-  answerLatencyMs,
-  answerLatencyProvider,
-  answerLatencyByProvider,
-  usage,
-  audioUsage,
-  sessionId,
-  activeSecondaryFeature,
-  onSecondaryFeature,
-  onClearTranscript,
-  onShortcuts,
-  onExport,
-  onOpenProject,
-}: {
-  open: boolean;
-  onOpenChange: (next: boolean) => void;
-  desktopStatus: FridayWindowStatus | null;
-  stealthMode: boolean;
-  shieldOpen: boolean;
-  onShieldToggle: () => void;
-  transcribeStatus: 'idle' | 'live' | 'error';
-  answerConnected: boolean;
-  codingConnected: boolean;
-  latencyMs: number | null;
-  answerLatencyMs: number | null;
-  answerLatencyProvider: AnswerProvider | null;
-  answerLatencyByProvider: Partial<Record<AnswerProvider, number>>;
-  usage: SessionUsageSummary | null;
-  audioUsage: AudioUsage | null;
-  sessionId: string;
-  activeSecondaryFeature: FeatureKey | null;
-  onSecondaryFeature: (key: FeatureKey) => void;
-  onClearTranscript: () => void;
-  onShortcuts: () => void;
-  onExport: () => void;
-  onOpenProject: (project: Project) => void;
-}) {
-  const panelRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const handler = (event: MouseEvent) => {
-      const target = event.target as Node | null;
-      if (!target) return;
-      if (panelRef.current?.contains(target)) return;
-      if (triggerRef.current?.contains(target)) return;
-      onOpenChange(false);
-    };
-    const escHandler = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') onOpenChange(false);
-    };
-    window.addEventListener('mousedown', handler);
-    window.addEventListener('keydown', escHandler);
-    return () => {
-      window.removeEventListener('mousedown', handler);
-      window.removeEventListener('keydown', escHandler);
-    };
-  }, [open, onOpenChange]);
-
-  return (
-    <div className="relative">
-      <button
-        ref={triggerRef}
-        type="button"
-        aria-label="More"
-        aria-expanded={open}
-        title="More"
-        onClick={() => onOpenChange(!open)}
-        className={cn(
-          'flex h-7 w-7 items-center justify-center rounded-md text-neutral-500 transition-colors hover:bg-white/60 hover:text-neutral-800 dark:text-neutral-400 dark:hover:bg-white/10 dark:hover:text-neutral-100',
-          open && 'bg-white/60 text-neutral-800 dark:bg-white/10 dark:text-neutral-100',
-        )}
-      >
-        <MoreVertical className="h-4 w-4" aria-hidden />
-      </button>
-      {open ? (
-        <div
-          ref={panelRef}
-          data-interactive="true"
-          className="pointer-events-auto absolute right-0 top-full z-50 mt-2 w-72 rounded-xl bg-white/85 p-3 text-[12px] text-neutral-700 shadow-[0_20px_50px_rgba(15,23,42,0.16)] backdrop-blur-2xl backdrop-saturate-150 dark:bg-neutral-900/85 dark:text-neutral-200 dark:shadow-[0_20px_50px_rgba(0,0,0,0.55)]"
-        >
-          {/* Status section */}
-          <div className="mb-2 px-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-500">
-            Status
-          </div>
-          <div className="flex flex-col gap-1.5 px-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-neutral-600 dark:text-neutral-400">Stealth</span>
-              <StealthIndicator
-                desktopStatus={desktopStatus}
-                stealthMode={stealthMode}
-                open={shieldOpen}
-                onToggle={onShieldToggle}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-neutral-600 dark:text-neutral-400">Connection</span>
-              <ConnectionPill
-                transcribe={transcribeStatus}
-                answer={answerConnected}
-                coding={codingConnected}
-              />
-            </div>
-            {latencyMs !== null ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-neutral-600 dark:text-neutral-400">Transcribe</span>
-                <LatencyBadge ms={latencyMs} />
-              </div>
-            ) : null}
-            {answerLatencyMs !== null && answerLatencyProvider ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-neutral-600 dark:text-neutral-400">Answer</span>
-                <AnswerLatencyBadge
-                  ms={answerLatencyMs}
-                  provider={answerLatencyProvider}
-                  byProvider={answerLatencyByProvider}
-                />
-              </div>
-            ) : null}
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-neutral-600 dark:text-neutral-400">Cost</span>
-              <CostPill usage={usage} />
-            </div>
-            {audioUsage ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-neutral-600 dark:text-neutral-400">Audio</span>
-                <AudioBudgetPill usage={audioUsage} />
-              </div>
-            ) : null}
-            {sessionId ? (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-neutral-600 dark:text-neutral-400">Session</span>
-                <span className="rounded-full bg-black/5 px-2 py-0.5 font-mono text-[10px] uppercase tracking-wider text-neutral-600 dark:bg-white/5 dark:text-neutral-300">
-                  {sessionId.slice(0, 8)}
-                </span>
-              </div>
-            ) : null}
-            {sessionId ? (
-              <AttachedProjectChips sessionId={sessionId} onOpen={onOpenProject} />
-            ) : null}
-          </div>
-
-          <div className="my-3 h-px bg-neutral-300/60 dark:bg-white/10" />
-
-          {/* Secondary features */}
-          <div className="mb-2 px-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-500">
-            Open
-          </div>
-          <div className="flex flex-col">
-            {SECONDARY_FEATURES.map((f) => {
-              const Icon = f.icon;
-              const isActive = activeSecondaryFeature === f.key;
-              return (
-                <button
-                  key={f.key}
-                  type="button"
-                  data-feature-trigger
-                  onClick={() => onSecondaryFeature(f.key)}
-                  className={cn(
-                    'flex items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/10',
-                    isActive && 'bg-black/5 text-neutral-900 dark:bg-white/10 dark:text-white',
-                  )}
-                >
-                  <Icon
-                    className="h-3.5 w-3.5 text-neutral-500 dark:text-neutral-400"
-                    aria-hidden
-                  />
-                  <span>{f.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          <div className="my-3 h-px bg-neutral-300/60 dark:bg-white/10" />
-
-          {/* Actions */}
-          <div className="flex flex-col">
-            <button
-              type="button"
-              onClick={onClearTranscript}
-              className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              <Eraser className="h-3.5 w-3.5 text-neutral-500 dark:text-neutral-400" aria-hidden />
-              <span>Clear transcript</span>
-            </button>
-            <button
-              type="button"
-              onClick={onShortcuts}
-              className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              <span className="flex items-center gap-2">
-                <Keyboard
-                  className="h-3.5 w-3.5 text-neutral-500 dark:text-neutral-400"
-                  aria-hidden
-                />
-                <span>Shortcuts</span>
-              </span>
-              <span className="font-mono text-[10px] text-neutral-500">⌘/</span>
-            </button>
-            <button
-              type="button"
-              onClick={onExport}
-              className="flex items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-black/5 dark:hover:bg-white/10"
-            >
-              <Download
-                className="h-3.5 w-3.5 text-neutral-500 dark:text-neutral-400"
-                aria-hidden
-              />
-              <span>Export session</span>
-            </button>
-          </div>
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function Transcript({
-  status,
-  finals,
-  interims,
-  privacyMode,
-  compact = false,
-  fill = false,
-}: {
-  status: Status;
-  finals: TranscriptLine[];
-  interims: Interims;
-  privacyMode: boolean;
-  /** Slim layout for embedded use inside the Listen panel. */
-  compact?: boolean;
-  /** Fills the parent column instead of using a fixed height (used in
-   *  the side-by-side Listen layout where the column controls height). */
-  fill?: boolean;
-}) {
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const [pinned, setPinned] = useState(true);
-
-  useLayoutEffect(() => {
-    const el = scrollRef.current;
-    if (!el || !pinned) return;
-    el.scrollTop = el.scrollHeight;
-  }, [finals, interims, pinned]);
-
-  const onScroll = () => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    setPinned(distanceFromBottom <= AUTOSCROLL_THRESHOLD_PX);
-  };
-
-  const jumpToLatest = () => {
-    setPinned(true);
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  };
-
-  const empty = finals.length === 0 && !interims.interviewer && !interims.candidate;
-  const emptyHeadline =
-    status === 'idle' ? 'Press Start to listen' : status === 'paused' ? 'Paused' : 'Listening…';
-  const emptyHint =
-    status === 'idle'
-      ? 'Play a video in any app and Friday will transcribe it here.'
-      : status === 'paused'
-        ? 'Hit Resume to keep transcribing.'
-        : 'Waiting for the first words.';
-
-  const glowTone = useMemo(() => {
-    if (status === 'recording') return 'bg-sky-500/10 opacity-100 dark:bg-sky-400/10';
-    if (status === 'paused') return 'bg-amber-400/10 opacity-80';
-    return 'opacity-0';
-  }, [status]);
-
-  return (
-    <div
-      className={cn(
-        'relative overflow-hidden rounded-xl',
-        // In fill mode the outer wrapper must take the full height of its
-        // parent column — otherwise the inner scroll div's `h-full` resolves
-        // to the wrapper's intrinsic (content) height and nothing scrolls,
-        // so newly-arriving transcript lines stack off the bottom edge.
-        fill && 'flex h-full flex-col',
-      )}
-    >
-      <div
-        aria-hidden
-        className={cn(
-          'pointer-events-none absolute bottom-0 left-1/2 h-72 w-[60rem] -translate-x-1/2 rounded-full blur-3xl transition-opacity duration-500',
-          glowTone,
-        )}
-      />
-      <div
-        ref={scrollRef}
-        onScroll={onScroll}
-        className={cn(
-          'relative z-10 overflow-y-auto scroll-smooth',
-          fill ? 'min-h-0 flex-1 px-3 py-3' : compact ? 'h-[22vh] px-5 py-4' : 'h-[60vh] px-8 py-8',
-        )}
-      >
-        <div
-          className={cn(
-            'mx-auto flex flex-col gap-4 tracking-normal',
-            compact || fill
-              ? 'max-w-[64ch] text-sm leading-snug'
-              : 'max-w-[60ch] text-lg leading-relaxed',
-          )}
-        >
-          {empty ? (
-            <div className="flex h-full flex-col items-center justify-center gap-3 py-16 text-center">
-              <div
-                className={cn(
-                  'flex h-9 w-9 items-center justify-center rounded-full border',
-                  status === 'recording'
-                    ? 'border-sky-300 bg-sky-50 text-sky-600 dark:border-sky-500/40 dark:bg-sky-950/30 dark:text-sky-400'
-                    : status === 'paused'
-                      ? 'border-amber-300 bg-amber-50 text-amber-600 dark:border-amber-500/40 dark:bg-amber-950/30 dark:text-amber-400'
-                      : 'border-neutral-300 bg-neutral-50 text-neutral-500 dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-400',
-                )}
-                aria-hidden
-              >
-                <span
-                  className={cn(
-                    'inline-block h-2 w-2 rounded-full bg-current',
-                    status === 'recording' && 'animate-pulse',
-                  )}
-                />
-              </div>
-              <p className="text-base font-medium text-neutral-700 dark:text-neutral-200">
-                {emptyHeadline}
-              </p>
-              <p className="max-w-[36ch] text-sm text-neutral-500 dark:text-neutral-400">
-                {emptyHint}
-              </p>
-            </div>
-          ) : (
-            <div
-              role="log"
-              aria-live="polite"
-              className={cn('flex flex-col gap-3.5', privacyMode && 'select-none blur-md')}
-            >
-              {groupTurns(finals, interims).map((turn, i) => (
-                <TranscriptTurn key={i} turn={turn} />
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-      {privacyMode ? (
-        <div className="pointer-events-none absolute inset-x-6 top-6 z-20 rounded-lg border border-neutral-200/80 bg-white/85 px-3 py-2 text-xs font-medium text-neutral-700 shadow-sm backdrop-blur dark:border-neutral-800/80 dark:bg-neutral-900/85 dark:text-neutral-200">
-          Stealth mode is on. Transcript content is masked in this window.
-        </div>
-      ) : null}
-      {!pinned ? (
-        <button
-          type="button"
-          onClick={jumpToLatest}
-          className="absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-neutral-300 bg-white/90 px-3 py-1.5 text-xs font-medium text-neutral-700 shadow-md backdrop-blur transition-colors hover:bg-white dark:border-neutral-700 dark:bg-neutral-900/90 dark:text-neutral-200 dark:hover:bg-neutral-900"
-        >
-          <svg viewBox="0 0 20 20" fill="currentColor" className="h-3.5 w-3.5" aria-hidden>
-            <path
-              fillRule="evenodd"
-              d="M10 3a.75.75 0 0 1 .75.75v10.69l3.97-3.97a.75.75 0 1 1 1.06 1.06l-5.25 5.25a.75.75 0 0 1-1.06 0l-5.25-5.25a.75.75 0 1 1 1.06-1.06l3.97 3.97V3.75A.75.75 0 0 1 10 3Z"
-              clipRule="evenodd"
-            />
-          </svg>
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-/** Consecutive lines from one speaker, plus that speaker's live partial. */
-interface Turn {
-  speaker: TranscriptSource;
-  lines: TranscriptLine[];
-  partial: string;
-}
-
-/** Group finals into speaker turns and attach each live partial to the
- *  speaker's trailing turn (or a new one if someone else spoke last). Lines
- *  without a source (single-stream sessions) count as the interviewer. */
-function groupTurns(finals: TranscriptLine[], interims: Interims): Turn[] {
-  const turns: Turn[] = [];
-  for (const line of finals) {
-    const speaker: TranscriptSource = line.source ?? 'interviewer';
-    const last = turns[turns.length - 1];
-    if (last && last.speaker === speaker) last.lines.push(line);
-    else turns.push({ speaker, lines: [line], partial: '' });
-  }
-  for (const speaker of ['interviewer', 'candidate'] as const) {
-    const partial = interims[speaker];
-    if (!partial) continue;
-    const last = turns[turns.length - 1];
-    if (last && last.speaker === speaker) last.partial = partial;
-    else turns.push({ speaker, lines: [], partial });
-  }
-  return turns;
-}
-
-function TranscriptTurn({ turn }: { turn: Turn }) {
-  const isCandidate = turn.speaker === 'candidate';
-  const asked = turn.lines.some((l) => l.asked);
-  return (
-    <section className={cn(isCandidate && 'pl-4')}>
-      <header className="mb-1 flex items-baseline justify-between gap-2 text-[11px] font-medium">
-        <span className="text-neutral-500 dark:text-neutral-400">
-          {isCandidate ? 'You' : 'Interviewer'}
-        </span>
-        {asked ? <span className="text-sky-600 dark:text-sky-400">Question</span> : null}
-      </header>
-      <div className="flex flex-col gap-1.5">
-        {turn.lines.map((line, i) => (
-          <p
-            key={i}
-            className={cn(
-              isCandidate
-                ? 'text-[0.92em] text-neutral-500 dark:text-neutral-400'
-                : cn(
-                    'border-l-2 pl-2.5',
-                    line.asked
-                      ? 'border-sky-500 text-neutral-950 dark:border-sky-400 dark:text-white'
-                      : 'border-neutral-300 text-neutral-800 dark:border-neutral-700 dark:text-neutral-200',
-                  ),
-            )}
-          >
-            {line.text}
-          </p>
-        ))}
-        {turn.partial ? (
-          <p
-            className={cn(
-              'italic',
-              isCandidate
-                ? 'text-[0.92em] text-neutral-400 dark:text-neutral-500'
-                : 'border-l-2 border-sky-300/60 pl-2.5 text-sky-700 dark:border-sky-400/40 dark:text-sky-300',
-            )}
-          >
-            {turn.partial}
-            <span className="ml-1 inline-block animate-pulse motion-reduce:animate-none">▍</span>
-          </p>
-        ) : null}
-      </div>
-    </section>
-  );
-}

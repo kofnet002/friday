@@ -3,7 +3,12 @@ import base64
 import pytest
 from pydantic import ValidationError
 
-from app.api.vision import ExtractRequest, decode_images, mark_scan_incomplete, should_emit_screen_question
+from app.api.vision import (
+    ExtractRequest,
+    decode_images,
+    mark_scan_incomplete,
+    should_emit_screen_question,
+)
 from app.models.coding import ExtractedProblem
 
 

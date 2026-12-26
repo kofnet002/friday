@@ -99,6 +99,24 @@ export function ProjectsLibrary({ sessionId }: { sessionId: string }) {
     void reload();
   };
 
+  const own = (projects ?? []).filter((p) => !p.repo_path);
+  const scanned = (projects ?? []).filter((p) => p.repo_path);
+  const scannedAttached = scanned.filter((p) => attached.has(p.id)).length;
+  const row = (p: ProjectSummary) => (
+    <ProjectRow
+      key={p.id}
+      project={p}
+      attached={attached.has(p.id)}
+      expanded={expandedId === p.id}
+      canAttach={Boolean(sessionId)}
+      onToggleExpand={() => setExpandedId((cur) => (cur === p.id ? null : p.id))}
+      onExpand={() => setExpandedId(p.id)}
+      onToggleAttach={(on) => void toggleAttach(p.id, on)}
+      onChanged={reload}
+      onDeleted={() => onDeleted(p.id)}
+    />
+  );
+
   return (
     <div className="flex flex-col gap-3">
       {projects === null ? (
@@ -107,22 +125,20 @@ export function ProjectsLibrary({ sessionId }: { sessionId: string }) {
           Loading projects…
         </p>
       ) : projects.length > 0 ? (
-        <ul className="flex flex-col gap-2">
-          {projects.map((p) => (
-            <ProjectRow
-              key={p.id}
-              project={p}
-              attached={attached.has(p.id)}
-              expanded={expandedId === p.id}
-              canAttach={Boolean(sessionId)}
-              onToggleExpand={() => setExpandedId((cur) => (cur === p.id ? null : p.id))}
-              onExpand={() => setExpandedId(p.id)}
-              onToggleAttach={(on) => void toggleAttach(p.id, on)}
-              onChanged={reload}
-              onDeleted={() => onDeleted(p.id)}
-            />
-          ))}
-        </ul>
+        <>
+          {own.length > 0 ? <ul className="flex flex-col gap-2">{own.map(row)}</ul> : null}
+          {scanned.length > 0 ? (
+            <details className="rounded-xl border border-neutral-200 px-3.5 py-2.5 dark:border-neutral-800">
+              <summary className="cursor-pointer text-sm text-neutral-700 dark:text-neutral-200">
+                From your projects folder ({scanned.length}, {scannedAttached} attached)
+              </summary>
+              <p className="mb-2 mt-1 text-xs text-neutral-500 dark:text-neutral-400">
+                Friday looks up code here when a question names the project.
+              </p>
+              <ul className="flex flex-col gap-2">{scanned.map(row)}</ul>
+            </details>
+          ) : null}
+        </>
       ) : !creating && !error ? (
         <p className="text-xs text-neutral-500 dark:text-neutral-400">
           No projects yet. Create one for a repo you shipped or a PR you&apos;ll be asked about.

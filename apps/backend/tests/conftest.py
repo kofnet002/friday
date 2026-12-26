@@ -13,12 +13,26 @@ Autouse fixtures here keep tests deterministic and side-effect-free:
 
 from __future__ import annotations
 
+import os
+import tempfile
+from pathlib import Path
 from typing import Any
+
+# Before any app import: tests must not write to the real log file.
+os.environ["FRIDAY_LOG_DIR"] = tempfile.mkdtemp(prefix="friday-test-logs-")
 
 import pytest
 
 from app import redis_client as rc
+from app import transcripts
 from app.services import question_detection as qd_mod
+from app.settings import settings
+
+
+@pytest.fixture(autouse=True)
+def _isolate_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never touch the developer's own sessions."""
+    monkeypatch.setattr(settings, "sqlite_path", str(tmp_path / "isolated.db"))
 
 
 @pytest.fixture(autouse=True)
@@ -63,3 +77,4 @@ def _isolate_qd_redis(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr(rc, "get_redis", no_redis)
+    monkeypatch.setattr(transcripts, "get_redis", no_redis)

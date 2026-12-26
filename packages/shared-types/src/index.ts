@@ -376,7 +376,9 @@ export type CodingMode = 'solve' | 'explain' | 'debug' | 'tests' | 'agent';
 /** Claude models selectable in screen mode (solving + screen reading). */
 export type ClaudeModel =
   | 'claude-opus-5-5'
+  | 'claude-opus-5-6'
   | 'claude-sonnet-5-5'
+  | 'claude-sonnet-5-6'
   | 'claude-haiku-5-5'
   | 'claude-fable-5-2';
 
@@ -482,6 +484,8 @@ export interface Project {
   brief_model: string | null;
   created_at: number;
   updated_at: number;
+  /** Set when a projects-folder scan made this project. */
+  repo_path?: string | null;
 }
 
 /** GET /api/projects adds aggregate source stats to each row. */
