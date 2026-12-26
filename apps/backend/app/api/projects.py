@@ -13,8 +13,6 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
 from app.db import (
-    add_code_chunks,
-    add_project_source,
     create_project,
     delete_project,
     delete_project_source,
@@ -31,8 +29,8 @@ from app.services.context_sources.code_index import CodeChunk, chunk_repo
 from app.services.context_sources.files import ingest_file
 from app.services.context_sources.folder import ingest_folder
 from app.services.context_sources.locate import locate_folder
-from app.services.context_sources.redact import redact
 from app.services.project_brief import start_brief
+from app.services.project_sources import store_source
 
 router = APIRouter(prefix="/api")
 
@@ -91,39 +89,6 @@ async def _require_project(project_id: str) -> dict[str, Any]:
     if not project:
         raise HTTPException(status_code=404, detail="project not found")
     return project
-
-
-async def _store(
-    project_id: str,
-    kind: str,
-    item: Ingested,
-    origin: str | None,
-    code_chunks: list[CodeChunk] | None = None,
-) -> dict[str, Any]:
-    source_id = uuid.uuid4().hex
-    text = redact(item.text)
-    if code_chunks is not None:
-        item.meta["code_chunks"] = len(code_chunks)
-    await add_project_source(
-        source_id=source_id,
-        project_id=project_id,
-        kind=kind,
-        title=item.title,
-        origin=origin,
-        raw_text=text,
-        meta=item.meta,
-    )
-    if code_chunks:
-        await add_code_chunks(
-            project_id=project_id, source_id=source_id, root=origin or "", chunks=code_chunks
-        )
-    return {
-        "id": source_id,
-        "kind": kind,
-        "title": item.title,
-        "chars": len(text),
-        "code_chunks": len(code_chunks or []),
-    }
 
 
 async def _ingest_folder_with_code(
@@ -201,7 +166,7 @@ async def sources_upload(
         raise HTTPException(status_code=400, detail=f"failed to parse: {exc}") from exc
     if title:
         item.title = title
-    return {"sources": [await _store(project_id, "file", item, file.filename)]}
+    return {"sources": [await store_source(project_id, "file", item, file.filename)]}
 
 
 @router.post("/projects/{project_id}/sources")
@@ -217,14 +182,14 @@ async def sources_create(project_id: str, payload: SourceCreate) -> dict[str, An
             item = Ingested(
                 title=payload.title or "Notes", text=text, meta={"truncated": truncated}
             )
-            stored.append(await _store(project_id, "text", item, None))
+            stored.append(await store_source(project_id, "text", item, None))
         elif payload.kind == "folder":
             if not payload.path:
                 raise IngestError("path is required")
             item, chunks = await _ingest_folder_with_code(payload.path, payload.include_diff)
             if payload.title:
                 item.title = payload.title
-            stored.append(await _store(project_id, "folder", item, item.meta.get("path"), chunks))
+            stored.append(await store_source(project_id, "folder", item, item.meta.get("path"), chunks))
         else:
             if not payload.project_dir:
                 raise IngestError("project_dir is required")
@@ -237,11 +202,11 @@ async def sources_create(project_id: str, payload: SourceCreate) -> dict[str, An
             # can't leave the project half-updated behind a 400.
             cwd = item.meta.get("cwd")
             repo = await _ingest_folder_with_code(cwd) if payload.include_repo and cwd else None
-            stored.append(await _store(project_id, "claude_code", item, payload.project_dir))
+            stored.append(await store_source(project_id, "claude_code", item, payload.project_dir))
             if repo:
                 repo_item, repo_chunks = repo
                 stored.append(
-                    await _store(
+                    await store_source(
                         project_id, "folder", repo_item, repo_item.meta.get("path"), repo_chunks
                     )
                 )

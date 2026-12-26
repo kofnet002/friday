@@ -158,12 +158,16 @@ def _looks_minified(text: str) -> bool:
 
 
 def chunk_repo(root: Path) -> list[CodeChunk]:
-    out: list[CodeChunk] = []
     files = [
         f
         for f in _walk(root, limit=MAX_FILES * 10)
         if f.suffix.lower() in CODE_EXTENSIONS and f.name not in SKIP_NAMES
     ][:MAX_FILES]
+    return chunk_files(root, files)
+
+
+def chunk_files(root: Path, files: list[Path]) -> list[CodeChunk]:
+    out: list[CodeChunk] = []
     for f in files:
         try:
             if f.stat().st_size > MAX_FILE_BYTES:

@@ -24,6 +24,7 @@ os.environ["FRIDAY_LOG_DIR"] = tempfile.mkdtemp(prefix="friday-test-logs-")
 import pytest
 
 from app import redis_client as rc
+from app import transcripts
 from app.services import question_detection as qd_mod
 from app.settings import settings
 
@@ -76,3 +77,4 @@ def _isolate_qd_redis(monkeypatch: pytest.MonkeyPatch) -> None:
         return None
 
     monkeypatch.setattr(rc, "get_redis", no_redis)
+    monkeypatch.setattr(transcripts, "get_redis", no_redis)

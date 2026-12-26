@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import PurePath
 from typing import Literal
 
 ANSWER_GENERATION_VERSION = "1.9.0"
@@ -43,6 +44,8 @@ class CodeRef:
 class AnswerContext:
     resume_text: str | None = None
     extra_instructions: str | None = None
+    # How the candidate matches the pasted job description (services/coach.py).
+    job_fit: str | None = None
     job_title: str | None = None
     company: str | None = None
     language: str | None = None
@@ -56,6 +59,8 @@ class AnswerContext:
     # Per-question code retrieval — rendered in the USER turn so the system
     # prompt (resume + projects) stays identical and prompt-cacheable.
     code_refs: tuple[CodeRef, ...] = field(default_factory=tuple)
+    # Scanned repos are attached, so code_refs may arrive on any question.
+    has_code: bool = False
     # Whether screenshots of on-screen charts/diagrams reach the model:
     # "attached" (sent with this answer), "partial" (some sent, others failed
     # to load), "unavailable" (the page has them but this provider can't see
@@ -92,9 +97,13 @@ PROJECT QUESTIONS
 - NEVER invent features, numbers, files or reasons the context does not contain. If the context does not cover the question, say what IS known in one bullet, then give an honest answer such as "I'd need to check — my instinct is…" and keep it short.
 - Questions unrelated to these projects: answer normally, ignoring the project context.
 
+"""
+
+# On its own when only scanned repos are attached: code can arrive, briefs can't.
+CITING_RULES = """\
 CITING CODE
 
-The user turn may include <code_references>: code blocks from the project's repository retrieved for this question, each with its file path and line range. When one of them directly shows the implementation that answers the question, end your response with this section:
+The user turn may include <code_references>: code blocks from the project's repository retrieved for this question, each with its project, file path and line range. When one of them directly shows the implementation that answers the question, end your response with this section:
 
 **📎 Source:**
 `<path>:<start>-<end>`
@@ -140,8 +149,12 @@ def answer_system_prompt(ctx: AnswerContext) -> str:
         if ctx.extra_instructions
         else ""
     )
+    if ctx.job_fit:
+        job_block += f"\n\n<job_fit>\n{ctx.job_fit.strip()}\n</job_fit>"
     projects_block = _projects_block(ctx.projects)
     projects_rules = PROJECT_RULES if projects_block else ""
+    if projects_block or ctx.has_code:
+        projects_rules += CITING_RULES
     language_block = (
         f"\n\nRespond in {ctx.language}." if ctx.language and ctx.language != "en" else ""
     )
@@ -251,8 +264,9 @@ def _code_refs_block(refs: tuple[CodeRef, ...] | None) -> str:
         return ""
     parts = ["<code_references>"]
     for r in refs:
+        project = f' project="{PurePath(r.root).name}"' if r.root else ""
         parts.append(
-            f'<code_reference path="{r.path}" lines="{r.start_line}-{r.end_line}">\n'
+            f'<code_reference{project} path="{r.path}" lines="{r.start_line}-{r.end_line}">\n'
             f"{r.code}\n</code_reference>"
         )
     parts.append("</code_references>\n\n")

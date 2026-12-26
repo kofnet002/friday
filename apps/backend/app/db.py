@@ -226,6 +226,8 @@ async def init_db() -> None:
                 "tailoring_json": "TEXT",
             },
         )
+        # Set on projects made by the portfolio scan: which repo, at which commit.
+        await _ensure_columns(db, "projects", {"repo_path": "TEXT", "repo_fingerprint": "TEXT"})
         await _ensure_columns(db, "usage_log", {"cache_read_tokens": "INTEGER"})
         await _ensure_columns(db, "qa_history", {"thread_id": "TEXT"})
         # Indexes that depend on migrated columns must run AFTER the
@@ -358,9 +360,11 @@ async def fork_session(source_id: str, new_id: str) -> bool:
             """
             INSERT INTO sessions (session_id, job_title, company, language,
                                   extra_instructions, resume_text,
-                                  interview_type, default_provider, created_at)
+                                  interview_type, default_provider,
+                                  job_description, tailoring_json, created_at)
             SELECT ?, job_title, company, language, extra_instructions,
-                   resume_text, interview_type, default_provider, ?
+                   resume_text, interview_type, default_provider,
+                   job_description, tailoring_json, ?
             FROM sessions WHERE session_id = ?
             """,
             (new_id, time.time(), source_id),
@@ -638,7 +642,7 @@ async def log_usage(
 
 _PROJECT_COLUMNS = (
     "id, name, description, brief, brief_status, brief_error, brief_edited, "
-    "brief_model, created_at, updated_at"
+    "brief_model, created_at, updated_at, repo_path"
 )
 
 
@@ -716,6 +720,60 @@ async def update_project(project_id: str, **fields: Any) -> None:
         await db.execute(
             f"UPDATE projects SET {assignments}, updated_at = ? WHERE id = ?",
             (*cols.values(), time.time(), project_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def set_project_repo(project_id: str, path: str, fingerprint: str | None) -> None:
+    db = await _fk_conn()
+    try:
+        await db.execute(
+            "UPDATE projects SET repo_path = ?, repo_fingerprint = ? WHERE id = ?",
+            (path, fingerprint, project_id),
+        )
+        await db.commit()
+    finally:
+        await db.close()
+
+
+async def projects_by_folder() -> dict[str, dict[str, Any]]:
+    """Folder path → the project holding it. A project the user made by hand
+    wins over one the portfolio scan made."""
+    db = await _fk_conn()
+    try:
+        async with db.execute(
+            """
+            SELECT p.id, p.repo_path, p.repo_fingerprint,
+                   COALESCE(p.repo_path, s.origin) AS folder
+            FROM projects p
+            LEFT JOIN project_sources s ON s.project_id = p.id AND s.kind = 'folder'
+            ORDER BY (p.repo_path IS NULL)
+            """
+        ) as cursor:
+            return {r["folder"]: dict(r) for r in await cursor.fetchall() if r["folder"]}
+    finally:
+        await db.close()
+
+
+async def get_portfolio_scan(root: str) -> dict[str, Any] | None:
+    db = await _fk_conn()
+    try:
+        async with db.execute("SELECT * FROM portfolio_scans WHERE root = ?", (root,)) as cursor:
+            row = await cursor.fetchone()
+            return dict(row) if row else None
+    finally:
+        await db.close()
+
+
+async def save_portfolio_scan(root: str, fingerprints_json: str, summary: str) -> None:
+    db = await _fk_conn()
+    try:
+        await db.execute(
+            "INSERT OR REPLACE INTO portfolio_scans (root, fingerprints_json, summary, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (root, fingerprints_json, summary, time.time()),
         )
         await db.commit()
     finally:

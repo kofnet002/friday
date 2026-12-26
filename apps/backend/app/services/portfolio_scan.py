@@ -8,11 +8,14 @@ sent to the model."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.services.context_sources.folder import _walk
 from app.services.context_sources.redact import redact
 
 # Any of these makes a folder a repo, and the scan does not descend into it.
@@ -54,10 +57,19 @@ DEFAULT_MAX_CHARS = 150_000
 
 
 @dataclass
+class Repo:
+    name: str  # path relative to the scanned folder
+    path: Path
+    fingerprint: str
+    text: str
+
+
+@dataclass
 class PortfolioScan:
     root: str
     repo_count: int
     text: str
+    repos: list[Repo] = field(default_factory=list)
 
 
 def _is_repo(d: Path) -> bool:
@@ -99,6 +111,32 @@ def _last_commit(d: Path) -> str | None:
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout.strip() or None
+
+
+def repo_fingerprint(d: Path, digest: str = "") -> str:
+    """Changes when the repo does: a new commit, or edits not yet committed.
+    A folder without git falls back to its description and file times."""
+    parts = [digest]
+    if (d / ".git").exists():
+        for args in (["rev-parse", "HEAD"], ["status", "--porcelain", "-z"]):
+            try:
+                out = subprocess.run(  # noqa: S603 - fixed argv, no shell
+                    ["git", "-C", str(d), *args],  # noqa: S607
+                    capture_output=True,
+                    timeout=20,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            parts.append(out.stdout.decode(errors="replace"))
+        changed = [d / entry[3:] for entry in parts[-1].split("\0") if len(entry) > 3]
+    else:
+        changed = _walk(d)
+    for f in changed:
+        try:
+            parts.append(f"{f}:{f.stat().st_mtime_ns}")
+        except OSError:
+            continue
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:20]
 
 
 def _package(d: Path) -> list[str]:
@@ -177,10 +215,17 @@ def describe_repo(root: Path, d: Path) -> str:
 
 
 def scan_portfolio(root: Path, max_chars: int = DEFAULT_MAX_CHARS) -> PortfolioScan:
-    repos = find_repos(root)
-    entries = [redact(describe_repo(root, d)) for d in repos]
+    found = find_repos(root)
+
+    def read(d: Path) -> Repo:
+        text = redact(describe_repo(root, d))
+        return Repo(d.relative_to(root).as_posix(), d, repo_fingerprint(d, text), text)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:  # mostly waiting on git
+        repos = list(pool.map(read, found))
+    entries = [r.text for r in repos]
     # Keep every repo in, trimming each evenly when the whole is over budget.
     if entries and sum(len(e) + 2 for e in entries) > max_chars:
         per = max(200, max_chars // len(entries) - 2)
         entries = [e[:per] for e in entries]
-    return PortfolioScan(root=str(root), repo_count=len(repos), text="\n\n".join(entries))
+    return PortfolioScan(root=str(root), repo_count=len(repos), text="\n\n".join(entries), repos=repos)

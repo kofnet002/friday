@@ -25,3 +25,21 @@ def portfolio_user_prompt(root: str, repo_count: int, digest: str) -> str:
         f"<digest>\n{digest}\n</digest>\n\n"
         "Write the portfolio summary."
     )
+
+
+PORTFOLIO_UPDATE_SYSTEM = (
+    PORTFOLIO_SYSTEM
+    + """
+
+You also get the summary written last time. Update it: rewrite only what the changed and removed projects affect, and keep every other line word for word."""
+)
+
+
+def portfolio_update_prompt(previous: str, changed: str, removed: list[str]) -> str:
+    gone = "\n".join(f"- {name}" for name in removed) or "(none)"
+    return (
+        f"<previous_summary>\n{previous}\n</previous_summary>\n\n"
+        f"<changed_projects>\n{changed or '(none)'}\n</changed_projects>\n\n"
+        f"<removed_projects>\n{gone}\n</removed_projects>\n\n"
+        "Write the full updated portfolio summary."
+    )

@@ -23,10 +23,14 @@ from app.redis_client import (
 from app.services import latency
 from app.services.answer import Provider, claude_answer_model, stream_answer
 from app.services.claude_api import normalize_claude_model
-from app.services.code_search import find_code_refs
+from app.services.coach import job_fit_text
 from app.services.limits import check_token_budget
 from app.services.metering import TokenUsage, meter
-from app.services.project_context import load_project_contexts
+from app.services.project_context import (
+    find_session_code,
+    has_scanned_code,
+    load_project_contexts,
+)
 from app.services.screen_memory import answer_image_keys
 from app.services.timings import Metric, record_timing
 from app.services.usage import ANSWER_PROMPT_OVERHEAD_TOKENS, record_answer_call
@@ -271,15 +275,17 @@ async def ws_answer(websocket: WebSocket, session_id: str | None = None) -> None
             screen_visuals=screen_visuals_state(len(images), wanted_images),
             prior_turns=prior_turns,
             projects=projects,
-            code_refs=await find_code_refs(
-                [p.project_id for p in projects if p.project_id],
+            has_code=await has_scanned_code(session_id),
+            job_fit=job_fit_text(persisted.get("tailoring_json")),
+            code_refs=await find_session_code(
+                session_id,
                 # Follow-ups ("why there?") lean on the thread's opening
                 # question for retrieval keywords.
                 " ".join([question, *(t.content for t in prior_turns if t.role == "user")]),
-                hints="\n".join(f"{p.brief or ''}\n{p.raw_text or ''}" for p in projects),
-            )
-            if projects
-            else (),
+                contexts=projects,
+                thread=" ".join(t.content for t in prior_turns),
+                transcript=recent_transcript or "",
+            ),
         )
 
         # Screen-originated answers carry the Screen panel's Claude model.

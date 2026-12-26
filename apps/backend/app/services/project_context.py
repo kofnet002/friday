@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.db import get_session_projects, list_project_sources
 from app.logging import log
-from app.prompts.answer_generation import ProjectContext
+from app.prompts.answer_generation import CodeRef, ProjectContext
+from app.services.code_search import find_code_refs
 from app.settings import settings
 
 
@@ -34,6 +36,12 @@ async def load_project_contexts(session_id: str | None) -> tuple[ProjectContext,
         log.warning("project_context.load_failed", session_id=session_id, error=str(exc))
         return ()
 
+    # Scanned repos without a brief are searched for code (find_session_code)
+    # but not pasted in: dozens of them would swamp the prompt, and the
+    # portfolio summary already describes them.
+    projects = [p for p in projects if p.get("brief") or not p.get("repo_path")]
+    sources = {p["id"]: sources[p["id"]] for p in projects}
+
     budget = settings.project_raw_budget_chars
     total_raw = sum(s["chars"] for rows in sources.values() for s in rows)
     include_all_raw = total_raw <= budget
@@ -57,3 +65,71 @@ async def load_project_contexts(session_id: str | None) -> tuple[ProjectContext,
 def project_keyterm_text(contexts: tuple[ProjectContext, ...]) -> str:
     """Text to mine for speech-recognition key terms (names, libraries)."""
     return "\n".join(f"{c.name}\n{c.brief or ''}" for c in contexts)
+
+
+# Words in repo names that don't identify the product.
+_GENERIC_NAME = frozenset(
+    """backend frontend landing website client server mobile admin portal dashboard
+    monorepo platform service services project starter template web app api test demo
+    main core page shop store site""".split()
+)
+_NAME_PART = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
+
+
+def named_projects(projects: list[dict[str, Any]], text: str) -> list[dict[str, Any]]:
+    """Projects that `text` mentions. Speech recognition splits names, so
+    "my harbor" and "harbor" both find myHarbor."""
+    words = re.findall(r"[a-z0-9]+", text.lower())
+    vocabulary, squashed = set(words), "".join(words)
+    out = []
+    for p in projects:
+        parts = [w.lower() for w in _NAME_PART.findall(p["name"])]
+        distinct = {w for w in parts if len(w) >= 5 and w not in _GENERIC_NAME}
+        whole = "".join(parts)
+        if distinct & vocabulary or (
+            len(whole) >= 6 and whole not in _GENERIC_NAME and whole in squashed
+        ):
+            out.append(p)
+    return out
+
+
+async def has_scanned_code(session_id: str | None) -> bool:
+    if not session_id:
+        return False
+    try:
+        return any(p.get("repo_path") for p in await get_session_projects(session_id))
+    except Exception as exc:  # never block a live answer on this
+        log.warning("project_context.code_failed", session_id=session_id, error=str(exc))
+        return False
+
+
+async def find_session_code(
+    session_id: str | None,
+    question: str,
+    *,
+    contexts: tuple[ProjectContext, ...] = (),
+    thread: str = "",
+    transcript: str = "",
+) -> tuple[CodeRef, ...]:
+    """Code for a live question: from the projects in the prompt, plus any
+    scanned repo being talked about. A repo nobody named is left out, since a
+    keyword match in an unrelated codebase only misleads the answer."""
+    if not session_id:
+        return ()
+    ids = [c.project_id for c in contexts if c.project_id]
+    try:
+        attached = await get_session_projects(session_id)
+    except Exception as exc:  # never block a live answer on this
+        log.warning("project_context.code_failed", session_id=session_id, error=str(exc))
+        attached = []
+    scanned = [p for p in attached if p.get("repo_path") and p["id"] not in ids]
+    for text in (question, thread, transcript):
+        named = named_projects(scanned, text)
+        if named:
+            ids += [p["id"] for p in named]
+            break
+    return await find_code_refs(
+        ids,
+        question,
+        hints="\n".join(f"{c.brief or ''}\n{c.raw_text or ''}" for c in contexts),
+    )

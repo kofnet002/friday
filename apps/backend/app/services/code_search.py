@@ -48,7 +48,7 @@ _IDENT = re.compile(
 )
 # Test / eval / fixture code repeats the vocabulary of the real code and
 # crowds it out; it is only wanted when the question is about testing.
-_TEST_PATH = re.compile(
+TEST_PATH = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|evals?|fixtures?)/|(?:^|/)test_|[._-](?:test|spec)\."
 )
 _TESTY_QUESTION = re.compile(r"\b(?:test|tests|tested|testing|eval|evals|spec|coverage|ci)\b", re.I)
@@ -122,7 +122,7 @@ async def _search(
     if not match:
         return []
     rows = await search_code_chunks(project_ids, match, CANDIDATES)
-    return [r for r in rows if keep_tests or not _TEST_PATH.search(str(r["path"]))]
+    return [r for r in rows if keep_tests or not TEST_PATH.search(str(r["path"]))]
 
 
 async def find_code_refs(

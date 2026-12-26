@@ -6,6 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.chat import router as chat_router
+from app.api.coach import router as coach_router
 from app.api.context import router as context_router
 from app.api.health import router as health_router
 from app.api.projects import router as projects_router
@@ -52,6 +53,7 @@ app.add_middleware(
 app.add_middleware(LocalOnlyMiddleware)
 
 app.include_router(health_router)
+app.include_router(coach_router)
 app.include_router(chat_router)
 app.include_router(context_router)
 app.include_router(projects_router)
