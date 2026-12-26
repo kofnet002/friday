@@ -26,6 +26,7 @@ export function PracticePanel({
   listening,
   onListen,
   onStopListening,
+  onClose,
 }: {
   sessionId: string;
   finals: TranscriptLine[];
@@ -34,6 +35,7 @@ export function PracticePanel({
   listening: boolean;
   onListen: () => Promise<boolean>;
   onStopListening: () => Promise<unknown>;
+  onClose: () => void;
 }) {
   const [question, setQuestion] = useState<PracticeQuestion | null>(null);
   const [skipped, setSkipped] = useState<string[]>([]);
@@ -155,6 +157,12 @@ export function PracticePanel({
 
   return (
     <div className="flex flex-col gap-4 text-sm text-neutral-800 dark:text-neutral-100">
+      <div className="flex items-center justify-between">
+        <h3 className="font-semibold">Practice</h3>
+        <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+          Done
+        </Button>
+      </div>
       {question ? (
         <>
           <div className="flex items-start gap-2">

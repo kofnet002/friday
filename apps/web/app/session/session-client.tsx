@@ -2330,6 +2330,7 @@ export function SessionClient() {
           listening={status === 'recording'}
           onListen={start}
           onStopListening={stop}
+          onClose={() => setActiveFeature(null)}
         />
       );
     }
@@ -2571,7 +2572,8 @@ export function SessionClient() {
               onOpenAutoFocus={(e) => e.preventDefault()}
               onInteractOutside={(e) => {
                 const target = e.target as HTMLElement | null;
-                if (target?.closest('[data-feature-trigger]')) {
+                // A stray click must not throw away a practice answer.
+                if (activeFeature === 'practice' || target?.closest('[data-feature-trigger]')) {
                   e.preventDefault();
                 }
               }}
