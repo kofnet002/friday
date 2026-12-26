@@ -11,13 +11,13 @@ from app.db import get_session
 from app.logging import log
 from app.providers.deepgram import DeepgramSession
 from app.providers.deepgram_flux import FluxSession, FluxTurnEvent
-from app.redis_client import append_transcript, recent_transcript_entries
 from app.services.keyterms import extract_keyterms
 from app.services.limits import add_audio_seconds, check_audio_budget
 from app.services.project_context import load_project_contexts, project_keyterm_text
 from app.services.question_detection import QuestionDetector
 from app.services.turn_detection import TurnCoordinator
 from app.settings import settings
+from app.transcripts import append_transcript, recent_transcript_entries
 
 # Each PCM frame from the desktop helper is 100ms long (16 kHz × 0.1s × 2 bytes).
 AUDIO_FRAME_SECONDS = 0.1

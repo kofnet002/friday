@@ -142,6 +142,58 @@ CREATE VIRTUAL TABLE IF NOT EXISTS project_code_fts USING fts5(
     tokenize = 'porter unicode61'
 );
 
+CREATE TABLE IF NOT EXISTS transcript_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    text TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    UNIQUE (session_id, ts, text)
+);
+
+-- How long people waited: 'first_token' and 'total' from the request,
+-- 'visible' from the interviewer's last word. Milliseconds.
+CREATE TABLE IF NOT EXISTS latency_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT,
+    metric TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    ms REAL NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_latency_created ON latency_log(created_at);
+
+CREATE TABLE IF NOT EXISTS session_reviews (
+    session_id TEXT PRIMARY KEY,
+    review_json TEXT NOT NULL,
+    qa_count INTEGER NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS practice_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    topic TEXT,
+    answer TEXT NOT NULL,
+    score INTEGER NOT NULL,
+    feedback_json TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_practice_session
+    ON practice_attempts(session_id, created_at DESC);
+
+-- Last scan of a projects folder, so a rescan only pays for what changed.
+CREATE TABLE IF NOT EXISTS portfolio_scans (
+    root TEXT PRIMARY KEY,
+    fingerprints_json TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS session_projects (
     session_id TEXT NOT NULL,
     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -160,13 +212,21 @@ def _db_path() -> Path:
 
 async def init_db() -> None:
     async with aiosqlite.connect(_db_path()) as db:
+        # Readers never wait on a writer, so logging can't delay an answer.
+        await db.execute("PRAGMA journal_mode = WAL")
         await db.executescript(SCHEMA)
         # Idempotent column adds for existing DBs that pre-date these fields.
         await _ensure_columns(
             db,
             "sessions",
-            {"interview_type": "TEXT", "default_provider": "TEXT"},
+            {
+                "interview_type": "TEXT",
+                "default_provider": "TEXT",
+                "job_description": "TEXT",
+                "tailoring_json": "TEXT",
+            },
         )
+        await _ensure_columns(db, "usage_log", {"cache_read_tokens": "INTEGER"})
         await _ensure_columns(db, "qa_history", {"thread_id": "TEXT"})
         # Indexes that depend on migrated columns must run AFTER the
         # _ensure_columns step — see the comment in SCHEMA next to the
@@ -267,6 +327,7 @@ async def session_overview(limit: int = 20) -> list[dict[str, Any]]:
                    (s.resume_text IS NOT NULL AND length(s.resume_text) > 0) AS has_resume,
                    COALESCE(q.qa_count, 0) AS qa_count,
                    COALESCE(u.cost_usd, 0.0) AS cost_usd,
+                   COALESCE(u.tokens, 0) AS tokens_used,
                    MAX(s.created_at, COALESCE(q.last_at, 0), COALESCE(u.last_at, 0))
                        AS last_active_at
             FROM sessions s
@@ -275,7 +336,9 @@ async def session_overview(limit: int = 20) -> list[dict[str, Any]]:
                 FROM qa_history GROUP BY session_id
             ) q ON q.session_id = s.session_id
             LEFT JOIN (
-                SELECT session_id, SUM(cost_usd) AS cost_usd, MAX(created_at) AS last_at
+                SELECT session_id, SUM(cost_usd) AS cost_usd,
+                       SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens,
+                       MAX(created_at) AS last_at
                 FROM usage_log GROUP BY session_id
             ) u ON u.session_id = s.session_id
             ORDER BY last_active_at DESC
@@ -328,6 +391,10 @@ async def delete_session(session_id: str) -> bool:
             "DELETE FROM coding_solutions WHERE session_id = ?",
             "DELETE FROM coding_agent_traces WHERE session_id = ?",
             "DELETE FROM session_projects WHERE session_id = ?",
+            "DELETE FROM transcript_entries WHERE session_id = ?",
+            "DELETE FROM latency_log WHERE session_id = ?",
+            "DELETE FROM session_reviews WHERE session_id = ?",
+            "DELETE FROM practice_attempts WHERE session_id = ?",
         ):
             await db.execute(statement, (session_id,))
         await db.commit()
@@ -540,14 +607,15 @@ async def log_usage(
     input_tokens: int | None = None,
     output_tokens: int | None = None,
     cost_usd: float | None = None,
+    cache_read_tokens: int | None = None,
 ) -> None:
     async with aiosqlite.connect(_db_path()) as db:
         await db.execute(
             """
             INSERT INTO usage_log (session_id, kind, provider, model,
                                    input_tokens, output_tokens, cost_usd,
-                                   created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                                   cache_read_tokens, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -557,6 +625,7 @@ async def log_usage(
                 input_tokens,
                 output_tokens,
                 cost_usd,
+                cache_read_tokens,
                 time.time(),
             ),
         )

@@ -17,18 +17,24 @@ expire so abandoned speculations don't accumulate.
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 from app.logging import log
+from app.services.timings import record_timing
 
 _TTL_S = 120.0
 _timelines: dict[str, dict[str, float]] = {}
+# candidate_id → (session, provider, model) that answered it.
+_answered_by: dict[str, tuple[str | None, str, str]] = {}
+_saving: set[asyncio.Task[None]] = set()
 
 
 def _prune(now: float) -> None:
     stale = [cid for cid, t in _timelines.items() if now - t.get("_created", now) > _TTL_S]
     for cid in stale:
         _timelines.pop(cid, None)
+        _answered_by.pop(cid, None)
 
 
 def mark(candidate_id: str | None, checkpoint: str, at: float | None = None) -> None:
@@ -42,9 +48,16 @@ def mark(candidate_id: str | None, checkpoint: str, at: float | None = None) -> 
     _maybe_report(candidate_id, timeline)
 
 
+def describe(candidate_id: str | None, session_id: str | None, provider: str, model: str) -> None:
+    """Note who is answering, so the saved wait can be compared per model."""
+    if candidate_id:
+        _answered_by[candidate_id] = (session_id, provider, model)
+
+
 def discard(candidate_id: str | None) -> None:
     if candidate_id:
         _timelines.pop(candidate_id, None)
+        _answered_by.pop(candidate_id, None)
 
 
 def _maybe_report(candidate_id: str, timeline: dict[str, float]) -> None:
@@ -63,3 +76,19 @@ def _maybe_report(candidate_id: str, timeline: dict[str, float]) -> None:
         if not k.startswith("_") and k != "last_word"
     }
     log.info("qd.latency", candidate_id=candidate_id, **stages)
+    session_id, provider, model = _answered_by.pop(candidate_id, (None, None, None))
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # called outside the server (tests, evals)
+        return
+    task = loop.create_task(
+        record_timing(
+            "visible",
+            float(stages["visible_ms"]),
+            session_id=session_id,
+            provider=provider,
+            model=model,
+        )
+    )
+    _saving.add(task)
+    task.add_done_callback(_saving.discard)

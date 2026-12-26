@@ -24,10 +24,12 @@ from app.db import (
     upsert_session,
 )
 from app.logging import log
-from app.redis_client import delete_session_state, recent_transcript_entries
+from app.redis_client import delete_session_state
 from app.services import portfolio_session
 from app.services.limits import audio_minutes_by_session, check_audio_budget
+from app.services.timings import timing_summary
 from app.settings import settings
+from app.transcripts import recent_transcript_entries
 
 router = APIRouter(prefix="/api/sessions")
 
@@ -113,6 +115,7 @@ async def get_sessions_overview(limit: int = 20) -> dict[str, Any]:
         r["audio_minutes_used"] = round(audio.get(r["session_id"], 0.0), 2)
     return {
         "sessions": rows,
+        "token_limit": settings.session_token_limit,
         "audio_minutes_limit": float(settings.session_audio_minute_limit),
     }
 
@@ -125,6 +128,12 @@ async def fork(session_id: str) -> dict[str, Any]:
     if not await fork_session(session_id, new_id):
         raise HTTPException(status_code=404, detail="session not found")
     return {"session_id": new_id}
+
+
+@router.get("/speed")
+async def answer_speed(days: int = 30, session_id: str | None = None) -> dict[str, Any]:
+    """How long answers took, per model."""
+    return {"rows": await timing_summary(min(max(1, days), 365), session_id)}
 
 
 @router.get("/latest")

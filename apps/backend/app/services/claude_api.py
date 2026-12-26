@@ -22,12 +22,13 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Iterable
 from functools import lru_cache
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from anthropic import AsyncAnthropic
 from anthropic.types.beta import BetaMessageParam
 
 from app.logging import log
+from app.services.metering import report_anthropic
 from app.settings import settings
 
 ClaudeTransport = Literal["api", "cli"]
@@ -51,6 +52,8 @@ _NO_EFFORT_PREFIXES = ("claude-sonnet-4-5", "claude-haiku-4", "claude-3")
 _FALLBACK_MODELS = frozenset(
     {
         "claude-fable-5-2",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
         "claude-opus-5-5",
         "claude-opus-5",
         "claude-fable-5-1",
@@ -214,6 +217,13 @@ def _content(
     return blocks
 
 
+def _usage_so_far(stream: Any) -> object | None:
+    try:
+        return cast(object, stream.current_message_snapshot.usage)
+    except Exception:  # cancelled before the first event
+        return None
+
+
 async def stream_claude_api(
     *,
     system: str,
@@ -256,11 +266,15 @@ async def stream_claude_api(
             thinking=thinking,
         )
     ) as stream:
-        async for text in stream.text_stream:
-            if text:
-                emitted = True
-                yield text
-        final = await stream.get_final_message()
+        try:
+            async for text in stream.text_stream:
+                if text:
+                    emitted = True
+                    yield text
+            final = await stream.get_final_message()
+        finally:
+            # Also when cancelled mid-answer: what was read so far is billed.
+            report_anthropic(_usage_so_far(stream))
     if final.stop_reason == "refusal":
         category = getattr(final.stop_details, "category", None) if final.stop_details else None
         log.warning("claude_api.refusal", model=model, category=category, emitted=emitted)
@@ -303,7 +317,10 @@ async def complete_claude_api(
         category = getattr(final.stop_details, "category", None) if final.stop_details else None
         raise RuntimeError(f"Claude refused the request (category={category})")
     text = "".join(block.text for block in final.content if block.type == "text")
+    if final.stop_reason == "max_tokens":
+        log.warning("claude_api.max_tokens", model=model, max_tokens=max_tokens)
     usage = final.usage
+    report_anthropic(usage)
     return text, int(usage.input_tokens or 0), int(usage.output_tokens or 0)
 
 

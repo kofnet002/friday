@@ -13,6 +13,7 @@ from app.api import sessions as sessions_api
 from app.db import append_qa, list_qa, log_usage
 from app.main import app
 from app.settings import settings
+from app.transcripts import append_transcript
 from tests.fake_redis import install_fake_redis
 
 
@@ -173,18 +174,7 @@ def test_delete_unknown_session_is_404(client: Any) -> None:
     assert client.delete("/api/sessions/nope").status_code == 404
 
 
-def test_export_includes_old_transcripts(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    from app import redis_client
-
+def test_export_includes_old_transcripts(client: Any) -> None:
     _create(client, "old", job_title="Backend")
-
-    class Lists:
-        async def lrange(self, key: str, start: int, end: int) -> list[str]:
-            assert key == "session:old:transcript"
-            return ['{"text": "said long ago", "timestamp": 1000}']
-
-    async def get_redis() -> Any:
-        return Lists()
-
-    monkeypatch.setattr(redis_client, "get_redis", get_redis)
+    asyncio.run(append_transcript("old", {"text": "said long ago", "timestamp": 1000}))
     assert "said long ago" in client.get("/api/sessions/old/export").text
