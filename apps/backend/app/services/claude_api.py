@@ -66,7 +66,9 @@ _FALLBACK_MODELS = frozenset(
 # request per model (thinking / effort), so any of these is safe to send.
 CLAUDE_MODEL_CHOICES: tuple[str, ...] = (
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "claude-sonnet-5-5",
+    "claude-sonnet-5-6",
     "claude-haiku-5-5",
     "claude-fable-5-2",
 )

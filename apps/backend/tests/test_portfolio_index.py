@@ -12,7 +12,7 @@ import pytest
 
 from app.backup import backup_db
 from app.db import get_session_projects, init_db, list_projects, search_code_chunks
-from app.prompts.answer_generation import AnswerContext, answer_system_prompt
+from app.prompts.answer_generation import AnswerContext, ProjectContext, answer_system_prompt
 from app.services import portfolio_index, portfolio_session
 from app.services.portfolio_index import pick_code_files
 from app.services.portfolio_scan import repo_fingerprint
@@ -104,6 +104,15 @@ def test_only_the_named_repo_is_searched(folder: Path) -> None:
             sid, "How do you reconcile the ledger?", thread="In zephyr pay we…"
         )
         assert [r.path for r in followup] == ["ledger.py"]
+        # A project with a brief, attached as well, must not take the slots.
+        other = next(p for p in await get_session_projects(sid) if p["name"] == "mapwise")
+        brief = ProjectContext(
+            project_id=other["id"], name="mapwise", brief="Ledger: `reconcile_ledger()` in maps.py"
+        )
+        refs = await find_session_code(
+            sid, "How does Lendery reconcile the ledger?", contexts=(brief,)
+        )
+        assert [r.path for r in refs] == ["loans.py"]
         # Not pasted into the prompt, but the citing rules are there.
         assert await load_project_contexts(sid) == ()
         assert await has_scanned_code(sid)
@@ -129,14 +138,38 @@ def test_backup_leaves_scanned_code_out(folder: Path) -> None:
 
 
 def test_names_are_matched_as_spoken() -> None:
-    projects = [{"name": n} for n in ("myHarbor", "acmepay-backend", "voyago-monorepo")]
+    projects = [{"name": n} for n in ("myHarbor", "acmepay-backend", "voyago-monorepo", "Vurm")]
 
     def names(text: str) -> list[str]:
         return [p["name"] for p in named_projects(projects, text)]
 
     assert names("Tell me about my harbor") == ["myHarbor"]
+    assert names("How does Vurm score risk?") == ["Vurm"]
     assert names("the Voyago booking flow") == ["voyago-monorepo"]
     assert names("what is your backend experience with a monorepo?") == []
+
+
+def test_a_projects_own_name_does_not_steer_the_search(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    imports = "".join(f"from zephyr.mod{i} import zephyr_{i}\n" for i in range(12))
+    login = "def login(email, password):\n" + "    check(password)\n" * 8
+    _repo(
+        tmp_path / "projects",
+        "zephyrPay",
+        {"README.md": "# Zephyr", "app.py": imports, "login.py": login},
+    )
+
+    async def run() -> None:
+        await init_db()
+        res = await portfolio_session.create_session_from_projects(
+            str(tmp_path / "projects"), None, Model()
+        )
+        refs = await find_session_code(res["session_id"], "In zephyr pay, how do people sign in?")
+        assert [r.path for r in refs] == ["login.py"]
+
+    asyncio.run(run())
 
 
 def test_code_files_exclude_tests_secrets_and_ignored(tmp_path: Path) -> None:

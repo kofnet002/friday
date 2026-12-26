@@ -71,7 +71,7 @@ def project_keyterm_text(contexts: tuple[ProjectContext, ...]) -> str:
 _GENERIC_NAME = frozenset(
     """backend frontend landing website client server mobile admin portal dashboard
     monorepo platform service services project starter template web app api test demo
-    main core page shop store site""".split()
+    main core page shop store site project projects feature features""".split()
 )
 _NAME_PART = re.compile(r"[A-Z]?[a-z0-9]+|[A-Z]+(?![a-z])")
 
@@ -86,11 +86,25 @@ def named_projects(projects: list[dict[str, Any]], text: str) -> list[dict[str, 
         parts = [w.lower() for w in _NAME_PART.findall(p["name"])]
         distinct = {w for w in parts if len(w) >= 5 and w not in _GENERIC_NAME}
         whole = "".join(parts)
+        if len(whole) >= 4 and whole not in _GENERIC_NAME:
+            distinct.add(whole)  # a short name such as Vurm, said as its own word
         if distinct & vocabulary or (
             len(whole) >= 6 and whole not in _GENERIC_NAME and whole in squashed
         ):
             out.append(p)
     return out
+
+
+def without_names(text: str, projects: list[dict[str, Any]]) -> str:
+    """`text` minus the project names. Inside its own repo a name is on every
+    import line, so searching for it buries the code that was asked about."""
+    for p in projects:
+        parts = _NAME_PART.findall(p["name"])
+        text = re.sub(r"[\s_-]*".join(map(re.escape, parts)), " ", text, flags=re.I)
+        for part in parts:
+            if len(part) >= 5 and part.lower() not in _GENERIC_NAME:
+                text = re.sub(rf"\b{re.escape(part)}\b", " ", text, flags=re.I)
+    return text
 
 
 async def has_scanned_code(session_id: str | None) -> bool:
@@ -122,14 +136,18 @@ async def find_session_code(
     except Exception as exc:  # never block a live answer on this
         log.warning("project_context.code_failed", session_id=session_id, error=str(exc))
         attached = []
-    scanned = [p for p in attached if p.get("repo_path") and p["id"] not in ids]
-    for text in (question, thread, transcript):
-        named = named_projects(scanned, text)
-        if named:
-            ids += [p["id"] for p in named]
-            break
+    query = question
+    if named := named_projects(attached, question) or named_projects(attached, thread):
+        # Asked about by name: code from any other project would crowd it out.
+        ids = [p["id"] for p in named]
+        query = without_names(question, named)
+    else:
+        scanned = [p for p in attached if p.get("repo_path") and p["id"] not in ids]
+        ids += [p["id"] for p in named_projects(scanned, transcript)]
     return await find_code_refs(
         ids,
-        question,
-        hints="\n".join(f"{c.brief or ''}\n{c.raw_text or ''}" for c in contexts),
+        query,
+        hints="\n".join(
+            f"{c.brief or ''}\n{c.raw_text or ''}" for c in contexts if c.project_id in ids
+        ),
     )

@@ -58,6 +58,29 @@ MAX_SEGMENT_TOKENS = 60
 _SEGMENT = re.compile(r"\n+|(?<=[.!?])\s+(?=[A-Z`*(])")
 
 
+# What people say for what code calls it.
+_SPOKEN = (
+    (re.compile(r"\b(?:sign|log)(?:s|ged|ging|ing)?[ -]?in\b", re.I), " login signin auth "),
+    (re.compile(r"\b(?:sign|log)(?:s|ged|ging|ing)?[ -]?out\b", re.I), " logout signout "),
+    (re.compile(r"\bsign(?:s|ed|ing)?[ -]?up\b", re.I), " signup register "),
+    (re.compile(r"\b(?:authentication|authenticated?)\b", re.I), " auth login authenticate "),
+)
+_IMPORT_LINE = re.compile(
+    r"^(?:import\b|from\s+\S+\s+import\b|export\s+\*|[)}\]]|\w+(?: as \w+)?,?$)"
+)
+
+
+def _spoken_to_code(text: str) -> str:
+    for pattern, code in _SPOKEN:
+        text = pattern.sub(code, text)
+    return text
+
+
+def _mostly_imports(body: str) -> bool:
+    lines = [ln.strip() for ln in body.splitlines() if ln.strip()]
+    return sum(bool(_IMPORT_LINE.match(ln)) for ln in lines) > len(lines) * 0.6
+
+
 def match_expression(text: str) -> str:
     """FTS5 OR-query from the meaningful words / identifiers in `text`.
     Identifiers are also split (snake_case, camelCase) so "generateBrief"
@@ -122,7 +145,12 @@ async def _search(
     if not match:
         return []
     rows = await search_code_chunks(project_ids, match, CANDIDATES)
-    return [r for r in rows if keep_tests or not TEST_PATH.search(str(r["path"]))]
+    return [
+        r
+        for r in rows
+        if (keep_tests or not TEST_PATH.search(str(r["path"])))
+        and not _mostly_imports(str(r["body"]))
+    ]
 
 
 async def find_code_refs(
@@ -137,7 +165,7 @@ async def find_code_refs(
         # Identifier-led results first (precise), then plain keyword results.
         rows = await _search(
             project_ids, hint_identifiers(question, hints), keep_tests=keep_tests
-        ) + await _search(project_ids, question, keep_tests=keep_tests)
+        ) + await _search(project_ids, _spoken_to_code(question), keep_tests=keep_tests)
     except Exception as exc:  # never block a live answer on retrieval
         log.warning("code_search.failed", error=str(exc))
         return ()
