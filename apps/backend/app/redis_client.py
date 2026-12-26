@@ -312,6 +312,18 @@ async def clear_screen_state(session_id: str) -> None:
     await cast(Awaitable[Any], client.delete(*keys))
 
 
+async def delete_session_state(session_id: str) -> None:
+    """Drop every key stored for a session (transcript, screenshots, caches)."""
+    client = await get_redis()
+    if client is None:
+        return
+    # Escaped: a session id holding glob characters must not match others.
+    match = f"session:{_glob_escape(session_id)}:*"
+    keys = [key async for key in client.scan_iter(match=match)]
+    if keys:
+        await cast(Awaitable[Any], client.delete(*keys))
+
+
 async def get_screen_context(session_id: str) -> str | None:
     client = await get_redis()
     if client is None:

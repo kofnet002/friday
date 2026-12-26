@@ -315,6 +315,25 @@ async def fork_session(source_id: str, new_id: str) -> bool:
         return True
 
 
+async def delete_session(session_id: str) -> bool:
+    """Remove a session and everything recorded under it. Attached projects
+    stay in the library; only the link goes. False when it doesn't exist."""
+    async with aiosqlite.connect(_db_path()) as db:
+        cursor = await db.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+        if cursor.rowcount == 0:
+            return False
+        for statement in (
+            "DELETE FROM qa_history WHERE session_id = ?",
+            "DELETE FROM usage_log WHERE session_id = ?",
+            "DELETE FROM coding_solutions WHERE session_id = ?",
+            "DELETE FROM coding_agent_traces WHERE session_id = ?",
+            "DELETE FROM session_projects WHERE session_id = ?",
+        ):
+            await db.execute(statement, (session_id,))
+        await db.commit()
+        return True
+
+
 async def latest_session() -> dict[str, Any] | None:
     rows = await list_sessions(limit=1)
     return rows[0] if rows else None

@@ -189,6 +189,19 @@ export async function fetchSessionDetail(
   }
 }
 
+/** Permanently delete a session. Null on success, else why it failed. */
+export async function deleteSession(sessionId: string): Promise<string | null> {
+  try {
+    const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    });
+    // Already gone is what was asked for.
+    return res.ok || res.status === 404 ? null : `request failed (${res.status})`;
+  } catch {
+    return 'could not reach the backend';
+  }
+}
+
 export function sessionExportUrl(sessionId: string): string {
   return `${BACKEND_HTTP_URL}/api/sessions/${sessionId}/export`;
 }
@@ -351,6 +364,42 @@ export async function fetchSessionsOverview(limit = 20): Promise<SessionsOvervie
 
 /** New session id carrying over `sessionId`'s role, resume and projects.
  *  Null when that session was never saved (nothing to carry over). */
+export type FromProjectsResult =
+  | { ok: true; sessionId: string; repoCount: number; root: string }
+  | { ok: false; error: string };
+
+/** New session whose context is a fresh scan of a projects folder, written
+ *  up by one model call (~20–40 s). */
+export async function createSessionFromProjects(
+  path: string,
+  jobTitle?: string,
+): Promise<FromProjectsResult> {
+  try {
+    const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/from-projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path, job_title: jobTitle || undefined }),
+    });
+    const body = (await res.json().catch(() => ({}))) as {
+      session_id?: string;
+      repo_count?: number;
+      root?: string;
+      detail?: string;
+    };
+    if (!res.ok || !body.session_id) {
+      return { ok: false, error: body.detail ?? `request failed (${res.status})` };
+    }
+    return {
+      ok: true,
+      sessionId: body.session_id,
+      repoCount: body.repo_count ?? 0,
+      root: body.root ?? path,
+    };
+  } catch {
+    return { ok: false, error: 'could not reach the backend' };
+  }
+}
+
 export async function forkSession(sessionId: string): Promise<string | null> {
   try {
     const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/${sessionId}/fork`, {
