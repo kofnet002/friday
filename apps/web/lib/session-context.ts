@@ -311,6 +311,25 @@ export async function fetchSessionUsage(sessionId: string): Promise<SessionUsage
   }
 }
 
+export interface SpeedRow {
+  metric: 'first_token' | 'total' | 'visible';
+  model: string;
+  count: number;
+  p50_ms: number;
+  p90_ms: number;
+}
+
+/** Answer waits over the last 30 days, most-used model first. */
+export async function fetchAnswerSpeed(): Promise<SpeedRow[]> {
+  try {
+    const res = await fetch(`${BACKEND_HTTP_URL}/api/sessions/speed`);
+    if (!res.ok) return [];
+    return ((await res.json()) as { rows: SpeedRow[] }).rows;
+  } catch {
+    return [];
+  }
+}
+
 export async function uploadResume(
   sessionId: string,
   file: File,
@@ -344,11 +363,13 @@ export interface SessionOverviewRow {
   has_resume: boolean;
   qa_count: number;
   cost_usd: number;
+  tokens_used: number;
   audio_minutes_used: number;
 }
 
 export interface SessionsOverview {
   sessions: SessionOverviewRow[];
+  token_limit: number;
   audio_minutes_limit: number;
 }
 

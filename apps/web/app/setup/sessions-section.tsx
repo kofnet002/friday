@@ -4,6 +4,7 @@ import { Download, FileText, MessageSquare, Trash2 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
 import { AudioBudgetPill } from '@/app/session/answer-panel';
+import { TokenBudgetPill } from '@/app/session/session-badges';
 import { Button } from '@/components/ui/button';
 import {
   deleteSession,
@@ -146,6 +147,7 @@ export function SessionsList({
                     ) : null}
                   </p>
                 </div>
+                <TokenBudgetPill used={s.tokens_used} limit={data.token_limit} />
                 <AudioBudgetPill
                   usage={{ used: s.audio_minutes_used, limit: data.audio_minutes_limit }}
                 />

@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   web:
-    name: typecheck (turbo)
+    name: typecheck + web/desktop tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +29,8 @@ jobs:
       # Runs typecheck across all workspaces (web, shared-types, prompts, ui,
       # backend).
       - run: pnpm turbo run typecheck
+      - run: pnpm --filter @friday/web test
+      - run: pnpm --filter @friday/desktop test
 
   backend:
     name: backend lint + tests

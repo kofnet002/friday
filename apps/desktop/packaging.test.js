@@ -34,11 +34,15 @@ test('every module reachable from main.js is packaged', () => {
   assert.deepEqual(missing, [], `add to build.files in package.json: ${missing.join(', ')}`);
 });
 
-test('packaged Electron runtime uses the locally installed ARM64 distribution', () => {
-  assert.equal(pkg.build.mac.target[0].arch.includes('arm64'), true);
-  assert.equal(typeof pkg.build.electronDist, 'string');
-  assert.equal(fs.existsSync(path.resolve(__dirname, pkg.build.electronDist)), true);
-});
+test(
+  'packaged Electron runtime uses the locally installed ARM64 distribution',
+  { skip: process.platform !== 'darwin' && 'needs the macOS Electron build' },
+  () => {
+    assert.equal(pkg.build.mac.target[0].arch.includes('arm64'), true);
+    assert.equal(typeof pkg.build.electronDist, 'string');
+    assert.equal(fs.existsSync(path.resolve(__dirname, pkg.build.electronDist)), true);
+  },
+);
 
 test('backend packaging pins the PyInstaller build tool', () => {
   const backendPackage = require('../backend/package.json');
